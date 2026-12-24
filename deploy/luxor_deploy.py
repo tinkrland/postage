@@ -43,61 +43,87 @@ def tarball() -> bytes:
     return buffer.getvalue()
 
 
-VERIFY = r'''
-import json, smtplib, sqlite3, sys, urllib.request
-sys.path.insert(0, "/root/postage")
+VERIFY = r"""
+import json, os, smtplib, sqlite3, subprocess, sys, urllib.request
 import dns.message, dns.query, dns.rcode
 
-SMTP_PORT = int(sys.argv[1]); DNS_PORT = int(sys.argv[2]); API_PORT = int(sys.argv[3])
-report = {}
+HOME = os.path.expanduser("~")
+SMTP_PORT, DNS_PORT, API_PORT, SUB_PORT = (int(x) for x in sys.argv[1:5])
+DB = os.path.join(HOME, ".postage", "postage.db")
+cred = json.load(open(os.path.join(HOME, "cred.json")))
+checks, report = {}, {}
 
-# --- dns: does our nameserver answer for the zone it generated?
-q = dns.message.make_query("satchelpost.dev", "MX")
-r = dns.query.udp(q, "127.0.0.1", port=DNS_PORT, timeout=5)
-report["dns_mx"] = [str(x) for x in r.answer]
-q = dns.message.make_query("p1._domainkey.satchelpost.dev", "TXT")
-r = dns.query.udp(q, "127.0.0.1", port=DNS_PORT, timeout=5)
-report["dns_dkim_present"] = bool(r.answer)
-q = dns.message.make_query("nope.satchelpost.dev", "A")
-r = dns.query.udp(q, "127.0.0.1", port=DNS_PORT, timeout=5)
-report["dns_nxdomain"] = dns.rcode.to_text(r.rcode())
 
-# --- smtp inbound: a stranger writes to the alias
-with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=10) as client:
-    client.ehlo("verify.local")
+def check(name, ok, detail=None):
+    checks[name] = bool(ok)
+    if detail is not None:
+        report[name] = detail
+
+
+# 1. our nameserver answers for the zone it generated
+mx = dns.query.udp(dns.message.make_query("satchelpost.dev", "MX"), "127.0.0.1", port=DNS_PORT, timeout=5)
+check("dns_mx", mx.answer and "mx.postage.email" in str(mx.answer[0]), str(mx.answer[0]) if mx.answer else "no answer")
+
+spf = dns.query.udp(dns.message.make_query("satchelpost.dev", "TXT"), "127.0.0.1", port=DNS_PORT, timeout=5)
+check("dns_spf", "v=spf1" in str(spf.answer), str(spf.answer[0])[:80] if spf.answer else "no answer")
+
+dkim = dns.query.udp(dns.message.make_query("p1._domainkey.satchelpost.dev", "TXT"), "127.0.0.1", port=DNS_PORT, timeout=5)
+check("dns_dkim_published", bool(dkim.answer), "p1._domainkey present" if dkim.answer else "missing")
+
+missing = dns.query.udp(dns.message.make_query("nobody.satchelpost.dev", "A"), "127.0.0.1", port=DNS_PORT, timeout=5)
+check("dns_nxdomain", dns.rcode.to_text(missing.rcode()) == "NXDOMAIN", dns.rcode.to_text(missing.rcode()))
+
+# 2. a stranger writes to the alias over real smtp, on port 25
+with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=15) as client:
+    client.ehlo("outside.example")
     client.sendmail("dana@example.com", ["research@agents.satchelpost.dev"],
                     "From: dana@example.com\r\nTo: research@agents.satchelpost.dev\r\n"
-                    "Subject: live check\r\n\r\nhello from outside\r\n")
+                    "Subject: live check\r\n\r\nhello from outside the vm\r\n")
 
-conn = sqlite3.connect("/root/.postage/postage.db")
-conn.row_factory = sqlite3.Row
-row = conn.execute("SELECT subject, via, address_id FROM messages WHERE subject='live check'").fetchone()
-report["inbound_stored"] = dict(row) if row else None
+conn = sqlite3.connect(DB); conn.row_factory = sqlite3.Row
+row = conn.execute("SELECT subject, via, address_id, trust_score FROM messages WHERE subject='live check'").fetchone()
+check("inbound_delivered_to_alias", row is not None and row["address_id"] == cred["inbox_id"],
+      dict(row) if row else "nothing stored")
 
-# --- submission: the agent authenticates and sends to a sibling inbox
-with open("/tmp/cred.json") as fh:
-    cred = json.load(fh)
-with smtplib.SMTP("127.0.0.1", SMTP_PORT + 62, timeout=10) as client:
+# 3. the agent authenticates on submission and sends to a sibling inbox
+with smtplib.SMTP("127.0.0.1", SUB_PORT, timeout=15) as client:
     client.ehlo("agent.local")
     client.login(cred["username"], cred["password"])
     client.sendmail(cred["username"], ["ops@agents.satchelpost.dev"],
                     "From: %s\r\nTo: ops@agents.satchelpost.dev\r\n"
-                    "Subject: from the agent\r\n\r\nsigned and delivered\r\n" % cred["username"])
+                    "Subject: signed hello\r\n\r\nsigned, queued, delivered\r\n" % cred["username"])
+check("submission_accepted_credential", True, cred["username"])
 
-sent = conn.execute("SELECT status FROM send_jobs ORDER BY created_at DESC LIMIT 1").fetchone()
-report["submission_job"] = dict(sent) if sent else None
-queued = conn.execute("SELECT status, attempts FROM outbound_queue ORDER BY created_at DESC LIMIT 1").fetchone()
-report["submission_queue"] = dict(queued) if queued else None
-report["api_health"] = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
-print(json.dumps(report, indent=2))
-'''
+# 4. drain the queue the way cron would, then read what happened
+subprocess.run([sys.executable, "-m", "src.cli", "queue", "flush"],
+               cwd=os.path.join(HOME, "postage"), env={**os.environ, "POSTAGE_DB": DB},
+               capture_output=True, check=False)
+job = conn.execute("SELECT status, attempts FROM send_jobs ORDER BY created_at DESC LIMIT 1").fetchone()
+check("outbound_job_sent", job is not None and job["status"] == "sent", dict(job) if job else "no job")
+
+landed = conn.execute("SELECT status FROM messages WHERE subject='signed hello'").fetchone()
+check("outbound_landed", landed is not None and landed["status"] == "sent", dict(landed) if landed else "not stored")
+
+health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
+check("api_health", health.get("ok") is True, health)
+
+print(json.dumps({"checks": checks, "evidence": report}, indent=2))
+failed = [k for k, ok in checks.items() if not ok]
+print("RESULT:", "all checks passed" if not failed else "FAILED " + ", ".join(failed))
+sys.exit(0 if not failed else 1)
+"""
 
 
 def run(sandbox, label: str, command: str, *, privileged: bool = False,
         timeout: float = 300, stdin: bytes | None = None) -> str:
-    result = sandbox.exec("bash", args=["-lc", command], privileged=privileged,
+    result = sandbox.exec(["bash", "-lc", command], privileged=privileged,
                           timeout=timeout, input=stdin)
-    output = (result.stdout or "") + (result.stderr or "")
+    def text(stream):
+        if isinstance(stream, bytes):
+            return stream.decode("utf-8", "replace")
+        return stream or ""
+
+    output = text(result.stdout) + text(result.stderr)
     print(f"\n$ {label}\n{output.strip()[:4000]}")
     return output
 
@@ -107,39 +133,44 @@ def main() -> int:
     parser.add_argument("--keep", action="store_true", help="leave the vm running")
     parser.add_argument("--low-ports", action="store_true", help="bind 25 and 53")
     parser.add_argument("--name", default="postage")
+    parser.add_argument("--workspace", default=os.environ.get("LUXOR_WORKSPACE_ID"))
     args = parser.parse_args()
 
-    if not os.environ.get("LUXOR_API_KEY"):
-        print("LUXOR_API_KEY is not set in this environment", file=sys.stderr)
+    token = os.environ.get("LUXOR_API_KEY_2") or os.environ.get("LUXOR_API_KEY")
+    if not token:
+        print("no luxor key in this environment", file=sys.stderr)
         return 2
 
     import tenki
 
-    client = tenki.Client()
+    client = tenki.Client(auth_token=token)
     print("authenticated as:", client.who_am_i())
+    for limit in client.get_usage():
+        print(f"  {limit.label}: {limit.current} of {limit.max} {limit.unit}")
 
     sandbox = client.create(name=args.name, cpu_cores=2, memory_mb=4096,
-                            allow_inbound=True, allow_outbound=True)
+                            allow_inbound=True, allow_outbound=True,
+                            workspace_id=args.workspace)
     print(f"sandbox {sandbox.id} ({sandbox.name}) ready")
 
     smtp_port = 25 if args.low_ports else 2525
     dns_port = 53 if args.low_ports else 5353
-    submission_port = smtp_port + 62
+    submission_port = 587 if args.low_ports else 2587
     api_port = 4319
 
     run(sandbox, "install python deps",
-        "apt-get update -qq && apt-get install -y -qq python3 python3-pip >/dev/null 2>&1; "
-        "python3 -m pip install --quiet --break-system-packages fastapi uvicorn dnspython "
-        "cryptography httpx 2>&1 | tail -2; python3 -V")
+        "sudo python3 -m pip install --quiet --break-system-packages fastapi uvicorn "
+        "dnspython cryptography httpx 2>&1 | tail -2; python3 -V; "
+        "python3 -c 'import fastapi, dns, cryptography; print(\"deps ok\")'")
 
     payload = tarball()
     print(f"shipping {len(payload)/1024:.0f} KiB of source")
-    run(sandbox, "unpack", "mkdir -p /root && cd /root && tar -xzf - && ls postage",
+    run(sandbox, "unpack", "cd $HOME && tar -xzf - && ls postage",
         stdin=payload)
 
-    run(sandbox, "provision a domain, an inbox, an alias and credentials", f"""
-cd /root/postage
-export POSTAGE_DB=/root/.postage/postage.db
+    run(sandbox, "provision a domain, an inbox, an alias and credentials", """
+cd $HOME/postage
+export POSTAGE_DB=$HOME/.postage/postage.db
 rm -f $POSTAGE_DB
 python3 -m src.cli init >/dev/null
 python3 -m src.cli domain add satchelpost.dev >/dev/null
@@ -147,37 +178,44 @@ python3 -m src.cli domain provision satchelpost.dev selfhosted >/dev/null
 python3 -m src.cli inbox new --agent satchel:ava-01 --domain satchelpost.dev --local ava >/dev/null
 python3 -m src.cli inbox new --agent satchel:ops-01 --domain satchelpost.dev --local ops >/dev/null
 python3 -m src.cli alias new ava@agents.satchelpost.dev research >/dev/null
-python3 -m src.cli password new ava@agents.satchelpost.dev --label vm > /tmp/cred.json
-python3 - <<'PY'
-import json, sqlite3
-cred = json.load(open("/tmp/cred.json"))
-conn = sqlite3.connect("/root/.postage/postage.db"); conn.row_factory = sqlite3.Row
+python3 -m src.cli password new ava@agents.satchelpost.dev --label vm > $HOME/cred.json
+python3 - <<PY
+import json, os, sqlite3
+home = os.path.expanduser("~")
+cred = json.load(open(os.path.join(home, "cred.json")))
+conn = sqlite3.connect(os.path.join(home, ".postage/postage.db")); conn.row_factory = sqlite3.Row
 inbox = conn.execute("SELECT id FROM addresses WHERE kind='inbox' AND local_part='ava'").fetchone()
-tenant = conn.execute("SELECT id FROM tenants LIMIT 1").fetchone()
-cred.update(tenant=tenant["id"], inbox_id=inbox["id"])
-json.dump(cred, open("/tmp/cred.json", "w"))
-print("credential for", cred["username"], "tenant", cred["tenant"])
+cred["inbox_id"] = inbox["id"]
+json.dump(cred, open(os.path.join(home, "cred.json"), "w"))
+print("credential for", cred["username"], "on inbox", cred["inbox_id"])
 PY
 """)
 
+    if args.low_ports:
+        run(sandbox, "free port 53 (the stub resolver holds it)",
+            "sudo systemctl disable --now systemd-resolved 2>&1 | tail -2; "
+            "sudo rm -f /etc/resolv.conf && echo 'nameserver 1.1.1.1' | sudo tee /etc/resolv.conf; "
+            "ss -lunp 2>/dev/null | grep ':53 ' || echo 'port 53 free'", privileged=True)
+
     run(sandbox, "start the stack", f"""
-cd /root/postage
-export POSTAGE_DB=/root/.postage/postage.db
+cd $HOME/postage
+export POSTAGE_DB=$HOME/.postage/postage.db
 export POSTAGE_MAIL_HOST=mx.postage.email
 export POSTAGE_PUBLIC_IP=$(curl -s -m 5 ifconfig.me || echo 203.0.113.10)
-nohup python3 -m src.cli serve --host 0.0.0.0 --port {api_port} \
+sudo -E nohup python3 -m src.cli serve --host 0.0.0.0 --port {api_port} \
   --smtp-port {smtp_port} --submission-port {submission_port} --dns-port {dns_port} \
-  > /tmp/postage.log 2>&1 &
-sleep 6
-cat /tmp/postage.log
+  > $HOME/postage.log 2>&1 &
+sleep 8
+cat $HOME/postage.log
 ss -lntup 2>/dev/null | grep -E ':{smtp_port}|:{submission_port}|:{dns_port}|:{api_port}' || true
 """, privileged=args.low_ports)
 
     run(sandbox, "verify: dns, inbound smtp, submission, api",
-        f"cd /root && python3 - <<'PY' {smtp_port} {dns_port} {api_port}\n{VERIFY}\nPY")
+        f"cd $HOME && python3 - <<'PY' {smtp_port} {dns_port} {api_port} {submission_port}\n{VERIFY}\nPY",
+        privileged=True)
 
     print("\n--- server log (tail) ---")
-    run(sandbox, "log", "tail -30 /tmp/postage.log")
+    run(sandbox, "log", "tail -40 $HOME/postage.log")
 
     if args.keep:
         print(f"\nkept: {sandbox.id}  (ssh with: luxor sandbox ssh {sandbox.id})")

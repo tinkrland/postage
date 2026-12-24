@@ -50,6 +50,19 @@ already be listed, and that is not something a code change fixes.
 * **attachments** are stored as text with the raw message; large binaries want object
   storage instead.
 
+## the three things that stop a first boot
+
+learned by running it on a fresh vm, in this order:
+
+1. **port 53 is already taken.** every modern distro runs a stub resolver on 127.0.0.53
+   that also grabs 0.0.0.0:53. `systemctl disable --now systemd-resolved` and point
+   `/etc/resolv.conf` at a public resolver, or your zone never binds.
+2. **port 25 and 53 need root.** the mail and dns listeners are privileged ports, so the
+   process runs as root or with the capability set. the api on 4319 does not.
+3. **the guest user is not root.** `~/.postage/postage.db` as `tenki` and the same path as
+   root are two different databases, and the symptom is a mail server that "works" while
+   every check reads an empty store.
+
 ## the operations calendar
 
 | when | what |
