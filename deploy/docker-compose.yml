@@ -1,0 +1,42 @@
+# one host, one process, four listeners.
+#
+# the ports below are the ones the internet needs to reach for mail to work at all:
+# 25 must be open inbound or nobody can send you mail, and 53 must be open or your zone
+# is invisible. if your provider blocks 25 (many do), set POSTAGE_SMARTHOST and read
+# journal/06 — the product still works, the path just stops being fully yours.
+services:
+  postage:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "25:25"        # inbound smtp
+      - "587:587"      # submission (auth required)
+      - "53:53/tcp"    # authoritative dns
+      - "53:53/udp"
+      - "4319:4319"    # control api — put this behind your own proxy, not the open net
+    volumes:
+      - postage-data:/data
+    environment:
+      POSTAGE_DB: /data/postage.db
+      # the hostname mail is received on. must have an A record in a zone we serve.
+      POSTAGE_MAIL_HOST: ${POSTAGE_MAIL_HOST:-mx.postage.email}
+      POSTAGE_NS1: ${POSTAGE_NS1:-ns1.postage.email}
+      POSTAGE_NS2: ${POSTAGE_NS2:-ns2.postage.email}
+      # the ip those names resolve to: your host's public ipv4.
+      POSTAGE_PUBLIC_IP: ${POSTAGE_PUBLIC_IP:?set your public ipv4}
+      POSTAGE_DMARC_RUA: ${POSTAGE_DMARC_RUA:-dmarc@postage.email}
+      POSTAGE_INGEST_SECRET: ${POSTAGE_INGEST_SECRET:?set a long random value}
+      # optional: only when the host blocks outbound 25
+      POSTAGE_SMARTHOST: ${POSTAGE_SMARTHOST:-}
+      POSTAGE_SMARTHOST_USER: ${POSTAGE_SMARTHOST_USER:-}
+      POSTAGE_SMARTHOST_PASS: ${POSTAGE_SMARTHOST_PASS:-}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:4319/healthz').read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  postage-data:
