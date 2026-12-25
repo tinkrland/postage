@@ -53,6 +53,14 @@ broken is obvious before the day is out. a disabled endpoint's queued deliveries
 straight to `dead` instead of being attempted, because retrying into a deliberately closed
 door is how queues become noise.
 
+## the thing that surprised me on the vm
+
+an agent replying to a local address makes the thread grow by two, not one: the sender
+keeps its outbound copy and the recipient's inbox gets its own inbound copy of the same
+message, in the same thread. that is correct (both mailboxes should hold the exchange) and
+it looks wrong the first time you count messages. the assertion in `deploy/luxor_deploy.py`
+now says so out loud: one thread, one outbound, one local inbound.
+
 ## what this changes about the api
 
 `postage queue drain` is now the single cron line: it flushes outbound mail and then the

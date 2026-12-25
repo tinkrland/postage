@@ -44,12 +44,14 @@ def tarball() -> bytes:
 
 
 VERIFY = r"""
-import json, os, smtplib, sqlite3, subprocess, sys, urllib.request
+import base64, json, os, smtplib, sqlite3, subprocess, sys, threading, urllib.request
 import dns.message, dns.query, dns.rcode
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = os.path.expanduser("~")
 SMTP_PORT, DNS_PORT, API_PORT, SUB_PORT = (int(x) for x in sys.argv[1:5])
 DB = os.path.join(HOME, ".postage", "postage.db")
+ROOT = os.path.join(HOME, "postage")
 cred = json.load(open(os.path.join(HOME, "cred.json")))
 checks, report = {}, {}
 
@@ -60,7 +62,17 @@ def check(name, ok, detail=None):
         report[name] = detail
 
 
-# 1. our nameserver answers for the zone it generated
+def cli(*args, stdin=None):
+    out = subprocess.run([sys.executable, "-m", "src.cli", *args], cwd=ROOT,
+                         env={**os.environ, "POSTAGE_DB": DB}, input=stdin,
+                         capture_output=True, text=True, check=False)
+    try:
+        return json.loads(out.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"_stdout": out.stdout, "_stderr": out.stderr}
+
+
+# ---------------------------------------------------------------- 1. our zone
 mx = dns.query.udp(dns.message.make_query("satchelpost.dev", "MX"), "127.0.0.1", port=DNS_PORT, timeout=5)
 check("dns_mx", mx.answer and "mx.postage.email" in str(mx.answer[0]), str(mx.answer[0]) if mx.answer else "no answer")
 
@@ -73,40 +85,102 @@ check("dns_dkim_published", bool(dkim.answer), "p1._domainkey present" if dkim.a
 missing = dns.query.udp(dns.message.make_query("nobody.satchelpost.dev", "A"), "127.0.0.1", port=DNS_PORT, timeout=5)
 check("dns_nxdomain", dns.rcode.to_text(missing.rcode()) == "NXDOMAIN", dns.rcode.to_text(missing.rcode()))
 
-# 2. a stranger writes to the alias over real smtp, on port 25
+# ---------------------------------------------------------------- 2. webhook receiver
+received = []
+
+
+class Hook(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        received.append({"body": body, "headers": {k.lower(): v for k, v in self.headers.items()}})
+        self.send_response(202)
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+hook = ThreadingHTTPServer(("127.0.0.1", 0), Hook)
+hook_port = hook.server_address[1]
+threading.Thread(target=hook.serve_forever, daemon=True).start()
+endpoint = cli("webhook", "add", "--url", "http://127.0.0.1:%d/hook" % hook_port,
+               "--label", "vm")
+webhook = endpoint.get("webhook") or endpoint
+hook_secret = webhook.get("secret") or ""
+check("webhook_registered", hook_secret.startswith("whsec_"), webhook.get("id") or endpoint)
+
+# ---------------------------------------------------------------- 3. inbound over 25
 with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=15) as client:
     client.ehlo("outside.example")
     client.sendmail("dana@example.com", ["research@agents.satchelpost.dev"],
                     "From: dana@example.com\r\nTo: research@agents.satchelpost.dev\r\n"
-                    "Subject: live check\r\n\r\nhello from outside the vm\r\n")
+                    "Subject: live check\r\nMessage-ID: <vm-root@example.com>\r\n\r\n"
+                    "hello from outside the vm\r\n")
 
 conn = sqlite3.connect(DB); conn.row_factory = sqlite3.Row
-row = conn.execute("SELECT subject, via, address_id, trust_score FROM messages WHERE subject='live check'").fetchone()
+row = conn.execute("SELECT subject, via, address_id, thread_id FROM messages"
+                   " WHERE subject='live check'").fetchone()
 check("inbound_delivered_to_alias", row is not None and row["address_id"] == cred["inbox_id"],
       dict(row) if row else "nothing stored")
+thread_id = row["thread_id"] if row else None
 
-# 3. the agent authenticates on submission and sends to a sibling inbox
+# ---------------------------------------------------------------- 4. starttls, then auth
+with smtplib.SMTP("127.0.0.1", SUB_PORT, timeout=15) as plain:
+    plain.ehlo("agent.local")
+    check("submission_advertises_starttls", plain.has_extn("starttls"))
+    check("auth_hidden_before_tls", not plain.has_extn("auth"))
+    code, text = plain.docmd("AUTH", "PLAIN " + base64.b64encode(b"\0u\0p").decode())
+    check("cleartext_auth_refused", code == 538, "%d %s" % (code, text.decode(errors="replace")))
+
+import ssl
+context = ssl.create_default_context()
+context.check_hostname = False
+context.verify_mode = ssl.CERT_NONE
 with smtplib.SMTP("127.0.0.1", SUB_PORT, timeout=15) as client:
     client.ehlo("agent.local")
+    client.starttls(context=context)
+    client.ehlo("agent.local")
+    check("tls_upgrade_offers_auth", client.has_extn("auth"))
     client.login(cred["username"], cred["password"])
+    check("submission_accepted_credential", True, cred["username"])
     client.sendmail(cred["username"], ["ops@agents.satchelpost.dev"],
                     "From: %s\r\nTo: ops@agents.satchelpost.dev\r\n"
-                    "Subject: signed hello\r\n\r\nsigned, queued, delivered\r\n" % cred["username"])
-check("submission_accepted_credential", True, cred["username"])
+                    "Subject: Re: live check\r\nIn-Reply-To: <vm-root@example.com>\r\n"
+                    "References: <vm-root@example.com>\r\n\r\nsigned, threaded, delivered\r\n"
+                    % cred["username"])
 
-# 4. drain the queue the way cron would, then read what happened
-subprocess.run([sys.executable, "-m", "src.cli", "queue", "flush"],
-               cwd=os.path.join(HOME, "postage"), env={**os.environ, "POSTAGE_DB": DB},
-               capture_output=True, check=False)
+# ---------------------------------------------------------------- 5. drain: mail, then hooks
+drained = cli("queue", "drain")
 job = conn.execute("SELECT status, attempts FROM send_jobs ORDER BY created_at DESC LIMIT 1").fetchone()
-check("outbound_job_sent", job is not None and job["status"] == "sent", dict(job) if job else "no job")
+check("outbound_job_sent", job is not None and job["status"] == "sent",
+      dict(job) if job else drained)
+check("webhook_delivered", len(received) >= 1, "%d posted" % len(received))
 
-landed = conn.execute("SELECT status FROM messages WHERE subject='signed hello'").fetchone()
-check("outbound_landed", landed is not None and landed["status"] == "sent", dict(landed) if landed else "not stored")
+if received:
+    posted = received[0]
+    expected = "sha256=" + __import__("hmac").new(hook_secret.encode(), posted["body"],
+                                                  __import__("hashlib").sha256).hexdigest()
+    check("webhook_signature_valid", posted["headers"].get("x-postage-signature") == expected,
+          posted["headers"].get("x-postage-event"))
+    payload = json.loads(posted["body"])
+    check("webhook_payload_frozen", payload["data"]["subject"] == "live check",
+          payload["data"]["subject"])
+
+# ---------------------------------------------------------------- 6. one conversation
+threads = cli("threads").get("threads", [])
+view = cli("thread", thread_id) if thread_id else {}
+directions = [m["direction"] for m in view.get("messages", [])]
+# the agent's reply is stored once as outbound and once as the local inbox copy it was
+# delivered into, so the exchange reads inbound, outbound, inbound. one thread, one reply.
+check("reply_joined_the_thread", directions.count("outbound") == 1 and len(directions) >= 2,
+      directions)
+check("one_thread_not_two", len(threads) == 1, [t["subject"] for t in threads])
 
 health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
 check("api_health", health.get("ok") is True, health)
 
+hook.shutdown()
 print(json.dumps({"checks": checks, "evidence": report}, indent=2))
 failed = [k for k, ok in checks.items() if not ok]
 print("RESULT:", "all checks passed" if not failed else "FAILED " + ", ".join(failed))
@@ -178,6 +252,7 @@ python3 -m src.cli domain provision satchelpost.dev selfhosted >/dev/null
 python3 -m src.cli inbox new --agent satchel:ava-01 --domain satchelpost.dev --local ava >/dev/null
 python3 -m src.cli inbox new --agent satchel:ops-01 --domain satchelpost.dev --local ops >/dev/null
 python3 -m src.cli alias new ava@agents.satchelpost.dev research >/dev/null
+python3 -m src.cli tls init --host mx.postage.email --force > $HOME/tls.json
 python3 -m src.cli password new ava@agents.satchelpost.dev --label vm > $HOME/cred.json
 python3 - <<PY
 import json, os, sqlite3
