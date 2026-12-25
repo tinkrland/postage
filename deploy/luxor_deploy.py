@@ -177,6 +177,94 @@ check("reply_joined_the_thread", directions.count("outbound") == 1 and len(direc
       directions)
 check("one_thread_not_two", len(threads) == 1, [t["subject"] for t in threads])
 
+# ---------------------------------------------------------------- 7. the inbox surface
+listing = cli("message", "list", "--inbox", "ava@agents.satchelpost.dev", "--q", "live")
+subjects = [m.get("subject") for m in listing.get("messages") or []]
+check("search_finds_the_message", "live check" in subjects, subjects)
+# the inbound one, not the agent's own reply, which also matches the search
+inbound_only = [m for m in listing.get("messages") or [] if m.get("direction") == "inbound"]
+target_id = (inbound_only or [{}])[0].get("id")
+
+marked = cli("message", "mark", target_id, "--read") if target_id else {}
+check("read_state_sticks", marked.get("read_at") is not None, marked.get("read_at"))
+labelled = cli("message", "label", target_id, "--label", "live") if target_id else {}
+check("labels_stick", "live" in (labelled.get("labels") or []), labelled.get("labels"))
+unread = cli("message", "list", "--inbox", "ava@agents.satchelpost.dev", "--unread")
+still_unread = [m.get("subject") for m in unread.get("messages") or []]
+check("unread_filter_excludes_it", "live check" not in still_unread, still_unread)
+
+# a file that arrives over smtp is on disk and streams back byte for byte
+from email.message import EmailMessage
+import hashlib
+payload = b"%PDF-1.4 the quote\n"
+file_message = EmailMessage()
+file_message["From"] = "dana@example.com"
+file_message["To"] = "research@agents.satchelpost.dev"
+file_message["Subject"] = "with a file"
+file_message["Message-ID"] = "<vm-file@example.com>"
+file_message.set_content("see attached\n")
+file_message.add_attachment(payload, maintype="application", subtype="pdf",
+                            filename="../../quote.pdf")
+with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=15) as client:
+    client.ehlo("outside.example")
+    client.sendmail("dana@example.com", ["research@agents.satchelpost.dev"],
+                    file_message.as_bytes())
+
+with_file = cli("message", "list", "--inbox", "ava@agents.satchelpost.dev", "--q", "with a file")
+file_id = (with_file.get("messages") or [{}])[0].get("id")
+files = cli("attachment", "list", "--message-id", file_id) if file_id else {}
+kept = (files.get("attachments") or [{}])[0]
+check("attachment_extracted_with_a_safe_name", kept.get("filename") == "quote.pdf",
+      kept.get("filename"))
+blob = b""
+if kept.get("id"):
+    arow = conn.execute("SELECT path, sha256, size FROM attachments WHERE id = ?",
+                        (kept["id"],)).fetchone()
+    if arow:
+        blob = open(arow["path"], "rb").read()
+check("attachment_bytes_intact", blob == payload,
+      hashlib.sha256(blob).hexdigest()[:16] if blob else "nothing on disk")
+
+# ---------------------------------------------------------------- 8. a draft, sent
+draft = cli("draft", "new", "--from", "ava@agents.satchelpost.dev", "--to",
+            "ops@agents.satchelpost.dev", "--subject", "a draft", "--text", "sent later")
+draft_id = draft.get("id")
+sent_draft = cli("draft", "send", draft_id) if draft_id else {}
+check("draft_sent_through_the_same_path",
+      (sent_draft.get("draft") or {}).get("status") == "sent",
+      (sent_draft.get("draft") or {}).get("status") or sent_draft)
+
+# ---------------------------------------------------------------- 9. poll instead of push
+log = cli("events", "--after", "0")
+check("event_log_is_pollable", log.get("cursor", 0) > 0, "%d events" % len(log.get("events") or []))
+again = cli("events", "--after", str(log.get("cursor", 0)))
+check("cursor_does_not_replay", again.get("events") == [], again.get("events"))
+
+# ---------------------------------------------------------------- 10. one address, two inboxes
+cli("inbox", "new", "--agent", "satchel:team-01", "--domain", "satchelpost.dev", "--local", "team")
+alias = cli("alias", "new", "ava@agents.satchelpost.dev", "shared")
+fan = cli("alias", "fanout", "shared@agents.satchelpost.dev", "team@agents.satchelpost.dev")
+with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=15) as client:
+    client.ehlo("outside.example")
+    client.sendmail("dana@example.com", ["shared@agents.satchelpost.dev"],
+                    "From: dana@example.com\r\nTo: shared@agents.satchelpost.dev\r\n"
+                    "Subject: for the team\r\nMessage-ID: <vm-team@example.com>\r\n\r\nhi\r\n")
+ava_copy = cli("message", "list", "--inbox", "ava@agents.satchelpost.dev", "--q", "for the team")
+team_copy = cli("message", "list", "--inbox", "team@agents.satchelpost.dev", "--q", "for the team")
+check("distribution_alias_reaches_both",
+      ava_copy.get("count") == 1 and team_copy.get("count") == 1,
+      [ava_copy.get("count"), team_copy.get("count")])
+
+# ---------------------------------------------------------------- 11. policy, not just records
+policy = cli("dns", "policy", "satchelpost.dev")
+zone_txt = " ".join(str(r.get("name")) + " " + str(r.get("value"))
+                    for r in cli("dns", "records", "satchelpost.dev").get("records", []))
+check("mta_sts_and_tls_rpt_published",
+      "_mta-sts.satchelpost.dev" in zone_txt and "v=TLSRPTv1" in zone_txt,
+      policy.get("mta_sts", {}).get("record"))
+check("dmarc_policy_is_readable", str(policy.get("dmarc", "")).startswith("v=DMARC1"),
+      policy.get("dmarc"))
+
 health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
 check("api_health", health.get("ok") is True, health)
 

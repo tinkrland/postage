@@ -226,6 +226,12 @@ def build_parser() -> argparse.ArgumentParser:
     anew = asub.add_parser("new")
     anew.add_argument("inbox")
     anew.add_argument("local_part")
+    afan = asub.add_parser("fanout", help="also deliver this alias to another inbox")
+    afan.add_argument("alias")
+    afan.add_argument("inbox")
+    afan_rm = asub.add_parser("fanout-rm")
+    afan_rm.add_argument("alias")
+    afan_rm.add_argument("inbox")
 
     relay = sub.add_parser("relay", help="revocable public front doors")
     rsub = relay.add_subparsers(dest="relay_cmd", required=True)
@@ -675,6 +681,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "alias":
+        if args.alias_cmd == "fanout":
+            try:
+                out(addr.add_alias_target(conn, tenant_id,
+                                          alias_id=addr.get(conn, tenant_id, args.alias).id,
+                                          address_id=addr.get(conn, tenant_id, args.inbox).id))
+            except addr.AddressError as exc:
+                raise SystemExit(f"error: {exc}") from exc
+            return 0
+        if args.alias_cmd == "fanout-rm":
+            out(addr.remove_alias_target(conn, tenant_id,
+                                         alias_id=addr.get(conn, tenant_id, args.alias).id,
+                                         address_id=addr.get(conn, tenant_id, args.inbox).id))
+            return 0
         try:
             alias = addr.add_alias(conn, tenant_id, inbox_id=args.inbox, local_part=args.local_part)
         except addr.AddressError as exc:
