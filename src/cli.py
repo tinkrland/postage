@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from . import addresses as addr
 from . import delivery, dnsauth
 from . import domains as dom
-from . import recipes, routing, sending, tls, webhooks
+from . import attachments, drafts, events, recipes, routing, sending, tls, webhooks
 from .config import SURFACES, ensure_tenant, mint_key
 from .db import audit, connect
 from .policy import authorize, get_policy, set_policy
@@ -89,6 +90,48 @@ def build_parser() -> argparse.ArgumentParser:
     hook.add_argument("--endpoint-id")
     hook.add_argument("--limit", type=int, default=50)
 
+    message = sub.add_parser("message", help="one message: read it, label it, release it")
+    message.add_argument("message_cmd",
+                         choices=["list", "show", "mark", "label", "release", "reject"])
+    message.add_argument("message_id", nargs="?")
+    message.add_argument("--inbox")
+    message.add_argument("--q", help="search subject, body and senders")
+    message.add_argument("--label")
+    message.add_argument("--unread", action="store_true")
+    message.add_argument("--archived", action="store_true")
+    message.add_argument("--before", help="keyset cursor from a previous page")
+    message.add_argument("--read", dest="read_flag", action="store_true")
+    message.add_argument("--limit", type=int, default=50)
+
+    draft = sub.add_parser("draft", help="compose now, send later")
+    draft.add_argument("draft_cmd", choices=["new", "list", "show", "send", "discard"])
+    draft.add_argument("draft_id", nargs="?")
+    draft.add_argument("--from", dest="from_addr")
+    draft.add_argument("--to", action="append")
+    draft.add_argument("--cc", action="append")
+    draft.add_argument("--bcc", action="append")
+    draft.add_argument("--subject", default="")
+    draft.add_argument("--text", default="")
+    draft.add_argument("--html")
+    draft.add_argument("--in-reply-to")
+    draft.add_argument("--at", help="schedule the send")
+    draft.add_argument("--attachment", action="append", help="attachment id")
+    draft.add_argument("--review", action="store_true")
+
+    attachment = sub.add_parser("attachment", help="files on a message")
+    attachment.add_argument("attachment_cmd", choices=["add", "get", "list"])
+    attachment.add_argument("attachment_id", nargs="?")
+    attachment.add_argument("--file", help="path to upload")
+    attachment.add_argument("--message-id")
+
+    events_parser = sub.add_parser("events", help="poll what happened since a cursor")
+    events_parser.add_argument("--after", type=int, default=0)
+    events_parser.add_argument("--inbox")
+    events_parser.add_argument("--limit", type=int, default=100)
+
+    metrics_parser = sub.add_parser("metrics", help="counts for an inbox or the tenant")
+    metrics_parser.add_argument("--inbox")
+
     threads_parser = sub.add_parser("threads", help="conversations, newest first")
     threads_parser.add_argument("--address")
     threads_parser.add_argument("--limit", type=int, default=50)
@@ -143,6 +186,15 @@ def build_parser() -> argparse.ArgumentParser:
     na.add_argument("--type", required=True)
     na.add_argument("--value", required=True)
     na.add_argument("--ttl", type=int, default=3600)
+    nrot = nsub.add_parser("rotate-dkim", help="new selector; the old one stays published")
+    nrot.add_argument("key")
+    nrot.add_argument("--selector")
+    npol = nsub.add_parser("policy", help="dmarc policy, mta-sts policy text")
+    npol.add_argument("key")
+    npol.add_argument("--dmarc", choices=["none", "quarantine", "reject"])
+    npol.add_argument("--pct", type=int)
+    npol.add_argument("--rua")
+    npol.add_argument("--show", action="store_true")
     nsc = nsub.add_parser("scope")
     nsc.add_argument("key")
     nsc.add_argument("--types")
@@ -336,6 +388,89 @@ def main(argv: list[str] | None = None) -> int:
             out(webhooks.disable(conn, tenant_id, args.endpoint_id))
         return 0
 
+    if args.cmd == "message":
+        if args.message_cmd == "list":
+            address_id = addr.get(conn, tenant_id, args.inbox).id if args.inbox else None
+            out(sending.messages(conn, tenant_id, address_id=address_id, q=args.q,
+                                 label=args.label, unread=True if args.unread else None,
+                                 archived=True if args.archived else False,
+                                 before=args.before, limit=args.limit))
+        elif args.message_cmd == "show":
+            row = conn.execute("SELECT * FROM messages WHERE tenant_id = ? AND id = ?",
+                               (tenant_id, args.message_id)).fetchone()
+            if not row:
+                raise SystemExit("error: no such message")
+            data = dict(row)
+            data["attachments"] = attachments.for_message(conn, tenant_id, args.message_id)
+            out(data)
+        elif args.message_cmd == "mark":
+            out(sending.mark(conn, tenant_id, args.message_id,
+                             read=True if args.read_flag else None,
+                             archived=True if args.archived else None))
+        elif args.message_cmd == "label":
+            if not args.label:
+                raise SystemExit("error: --label is required")
+            out(sending.mark(conn, tenant_id, args.message_id, add_labels=[args.label]))
+        elif args.message_cmd == "release":
+            conn.execute("UPDATE messages SET status = 'received' WHERE tenant_id = ? AND id = ?",
+                         (tenant_id, args.message_id))
+            conn.commit()
+            events.emit(conn, tenant_id, "message.released", message_id=args.message_id)
+            out({"message_id": args.message_id, "status": "received"})
+        else:
+            conn.execute("UPDATE messages SET status = 'rejected' WHERE tenant_id = ? AND id = ?",
+                         (tenant_id, args.message_id))
+            conn.commit()
+            events.emit(conn, tenant_id, "message.rejected", message_id=args.message_id)
+            out({"message_id": args.message_id, "status": "rejected"})
+        return 0
+
+    if args.cmd == "draft":
+        if args.draft_cmd == "new":
+            address = addr.get(conn, tenant_id, args.from_addr or "")
+            created = drafts.create(conn, tenant_id, address_id=address.id, to=args.to,
+                                    cc=args.cc, bcc=args.bcc, subject=args.subject,
+                                    text=args.text, html=args.html,
+                                    in_reply_to=args.in_reply_to, scheduled_at=args.at,
+                                    attachment_ids=args.attachment)
+            events.emit(conn, tenant_id, "draft.created", address_id=address.id,
+                        payload={"draft_id": created["id"]})
+            out(created)
+        elif args.draft_cmd == "list":
+            out({"drafts": drafts.list_drafts(conn, tenant_id, limit=50)})
+        elif args.draft_cmd == "show":
+            out(drafts.get(conn, tenant_id, args.draft_id))
+        elif args.draft_cmd == "send":
+            out(drafts.send(conn, tenant_id, args.draft_id, requires_review=args.review))
+        else:
+            out(drafts.discard(conn, tenant_id, args.draft_id))
+        return 0
+
+    if args.cmd == "attachment":
+        if args.attachment_cmd == "add":
+            data = open(args.file, "rb").read()
+            out(attachments.save(conn, tenant_id, filename=os.path.basename(args.file),
+                                 content_type=None, data=data))
+        elif args.attachment_cmd == "list":
+            out({"attachments": attachments.for_message(conn, tenant_id, args.message_id)})
+        else:
+            row, data = attachments.read(conn, tenant_id, args.attachment_id)
+            print(f"{row['filename']} {row['content_type']} {len(data)} bytes",
+                  file=sys.stderr)
+            out(row)
+        return 0
+
+    if args.cmd == "events":
+        address_id = addr.get(conn, tenant_id, args.inbox).id if args.inbox else None
+        out(events.since(conn, tenant_id, after=args.after, address_id=address_id,
+                         limit=args.limit))
+        return 0
+
+    if args.cmd == "metrics":
+        address_id = addr.get(conn, tenant_id, args.inbox).id if args.inbox else None
+        out(sending.metrics(conn, tenant_id, address_id=address_id))
+        return 0
+
     if args.cmd == "threads":
         out({"threads": sending.threads(conn, tenant_id, address_id=args.address,
                                         limit=args.limit)})
@@ -490,6 +625,17 @@ def main(argv: list[str] | None = None) -> int:
             stored = dom.write_records(conn, domain, [{**record, "source": "api"}])
             out({"written": stored, "served_by": "postage",
                  "health": dom.refresh_health(conn, domain)})
+            return 0
+        if args.dns_cmd == "rotate-dkim":
+            out(dnsauth.rotate_dkim(conn, domain, args.selector))
+            return 0
+        if args.dns_cmd == "policy":
+            if args.dmarc or args.pct is not None or args.rua:
+                out(dnsauth.set_dmarc_policy(conn, domain, policy=args.dmarc,
+                                             pct=args.pct, rua=args.rua))
+                domain = _domain(conn, tenant_id, args.key)   # the row changed underneath us
+            out({"domain": domain["name"], "dmarc": dnsauth.dmarc_record(domain),
+                 "mta_sts": dnsauth.mta_sts_policy(domain)})
             return 0
         if args.dns_cmd == "verify":
             report = dnsauth.verify_zone(conn, domain)

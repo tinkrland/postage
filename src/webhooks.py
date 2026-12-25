@@ -64,7 +64,7 @@ def _check_url(url: str) -> str:
 
 def add_endpoint(conn: sqlite3.Connection, tenant_id: str, *, url: str,
                  events: list[str] | None = None, label: str | None = None,
-                 secret: str | None = None) -> dict:
+                 secret: str | None = None, address_id: str | None = None) -> dict:
     _check_url(url)
     events = events or ["message.received"]
     unknown = [e for e in events if e not in EVENTS]
@@ -73,9 +73,9 @@ def add_endpoint(conn: sqlite3.Connection, tenant_id: str, *, url: str,
     endpoint_id = new_id("whk")
     conn.execute(
         "INSERT INTO webhook_endpoints (id, tenant_id, url, secret, events, label, status,"
-        " created_at) VALUES (?,?,?,?,?,?, 'active', ?)",
+        " address_id, created_at) VALUES (?,?,?,?,?,?, 'active', ?, ?)",
         (endpoint_id, tenant_id, url, secret or f"whsec_{secrets.token_urlsafe(24)}",
-         json.dumps(events), label, now()))
+         json.dumps(events), label, address_id, now()))
     conn.commit()
     return endpoint(conn, tenant_id, endpoint_id, reveal_secret=True)
 
@@ -136,9 +136,11 @@ def enqueue(conn: sqlite3.Connection, tenant_id: str, event: str, payload: dict,
     """queue one delivery per active endpoint subscribed to this event."""
     if event not in EVENTS:
         raise WebhookError(f"unknown event {event}")
+    # an endpoint registered on one inbox only hears about that inbox
     rows = conn.execute(
-        "SELECT * FROM webhook_endpoints WHERE tenant_id = ? AND status = 'active'",
-        (tenant_id,)).fetchall()
+        "SELECT * FROM webhook_endpoints WHERE tenant_id = ? AND status = 'active'"
+        " AND (address_id IS NULL OR address_id = ?)",
+        (tenant_id, payload.get("address_id"))).fetchall()
     body = json.dumps({"event": event, "id": new_id("evt"), "created_at": now(),
                        "data": payload}, separators=(",", ":"))
     queued = []

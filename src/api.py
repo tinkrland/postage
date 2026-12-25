@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from . import addresses as addr, webhooks
+from . import addresses as addr, attachments, drafts, events, webhooks
 from . import domains as dom
 from . import recipes, routing, sending
 from .config import SURFACES, hash_key, ingest_secret, key_surface
@@ -590,9 +590,49 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
 
     @app.get("/v1/mail-api/messages")
-    def message_list(address_id: str | None = None, limit: int = 50,
+    def message_list(address_id: str | None = None, limit: int = 50, q: str | None = None,
+                     label: str | None = None, unread: bool | None = None,
+                     archived: bool | None = False, before: str | None = None,
+                     direction: str | None = None, thread_id: str | None = None,
                      key: dict = Depends(surface_auth("mail_api", "mail:read"))):
-        return {"messages": sending.messages(conn, key["tenant_id"], address_id=address_id, limit=limit)}
+        return sending.messages(conn, key["tenant_id"], address_id=address_id, limit=limit,
+                                q=q, label=label, unread=unread, archived=archived,
+                                before=before, direction=direction, thread_id=thread_id)
+
+    @app.get("/v1/mail-api/messages/{message_id}")
+    def message_get(message_id: str, key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        row = conn.execute("SELECT * FROM messages WHERE tenant_id = ? AND id = ?",
+                           (key["tenant_id"], message_id)).fetchone()
+        if not row:
+            raise HTTPException(404, f"no message {message_id}")
+        data = dict(row)
+        for field in ("to_addrs", "cc_addrs", "labels", "extracted", "refs"):
+            data[field] = json.loads(data.get(field) or "[]" if field != "extracted" else data.get(field) or "{}")
+        data["attachments"] = attachments.for_message(conn, key["tenant_id"], message_id)
+        data["unread"] = data.get("read_at") is None
+        return data
+
+    @app.patch("/v1/mail-api/messages/{message_id}")
+    def message_mark(message_id: str, body: dict,
+                     key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return sending.mark(conn, key["tenant_id"], message_id,
+                                read=body.get("read"), archived=body.get("archived"),
+                                add_labels=body.get("add_labels"),
+                                remove_labels=body.get("remove_labels"),
+                                set_labels=body.get("labels"))
+        except sending.SendError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/v1/mail-api/labels")
+    def label_list(address_id: str | None = None,
+                   key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        return {"labels": sending.labels(conn, key["tenant_id"], address_id=address_id)}
+
+    @app.get("/v1/mail-api/metrics")
+    def metric_list(address_id: str | None = None,
+                    key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        return sending.metrics(conn, key["tenant_id"], address_id=address_id)
 
     @app.get("/v1/mail-api/threads")
     def thread_list(address_id: str | None = None, limit: int = 50,
@@ -606,6 +646,120 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
             return sending.thread(conn, key["tenant_id"], thread_id)
         except sending.SendError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    # ---------------------------------------------------------------- drafts
+    @app.post("/v1/mail-api/drafts", status_code=201)
+    def draft_create(body: dict, key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            address = addr.get(conn, key["tenant_id"], body.get("inbox_id") or body.get("from"))
+        except addr.AddressError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        try:
+            created = drafts.create(
+                conn, key["tenant_id"], address_id=address.id,
+                to=body.get("to") if isinstance(body.get("to"), list) else [body.get("to")],
+                cc=body.get("cc"), bcc=body.get("bcc"), subject=body.get("subject", ""),
+                text=body.get("text", ""), html=body.get("html"),
+                in_reply_to=body.get("in_reply_to"), refs=body.get("references"),
+                scheduled_at=body.get("scheduled_at") or body.get("at"),
+                attachment_ids=body.get("attachment_ids"))
+        except (drafts.DraftError, attachments.AttachmentError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        events.emit(conn, key["tenant_id"], "draft.created", address_id=address.id,
+                    payload={"draft_id": created["id"]})
+        return created
+
+    @app.get("/v1/mail-api/drafts")
+    def draft_list(inbox_id: str | None = None, status: str | None = "draft", limit: int = 50,
+                   key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        address_id = None
+        if inbox_id:
+            try:
+                address_id = addr.get(conn, key["tenant_id"], inbox_id).id
+            except addr.AddressError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        return {"drafts": drafts.list_drafts(conn, key["tenant_id"], address_id=address_id,
+                                             status=status, limit=limit)}
+
+    @app.get("/v1/mail-api/drafts/{draft_id}")
+    def draft_get(draft_id: str, key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        try:
+            return drafts.get(conn, key["tenant_id"], draft_id)
+        except drafts.DraftError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.patch("/v1/mail-api/drafts/{draft_id}")
+    def draft_update(draft_id: str, body: dict,
+                     key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return drafts.update(conn, key["tenant_id"], draft_id, body)
+        except drafts.DraftError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/v1/mail-api/drafts/{draft_id}")
+    def draft_discard(draft_id: str, key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return drafts.discard(conn, key["tenant_id"], draft_id)
+        except drafts.DraftError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/v1/mail-api/drafts/{draft_id}/send")
+    def draft_send(draft_id: str, body: dict | None = None,
+                   key: dict = Depends(surface_auth("mail_api", "mail:send"))):
+        try:
+            return drafts.send(conn, key["tenant_id"], draft_id,
+                               requires_review=bool((body or {}).get("requires_review")))
+        except (drafts.DraftError, sending.SendError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    # ------------------------------------------------------------ attachments
+    @app.post("/v1/mail-api/attachments", status_code=201)
+    def attachment_upload(body: dict, key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        import base64 as _b64
+        try:
+            data = _b64.b64decode(body.get("content_base64") or "", validate=True)
+        except Exception as exc:
+            raise HTTPException(400, "content_base64 is not valid base64") from exc
+        try:
+            saved = attachments.save(conn, key["tenant_id"], filename=body.get("filename"),
+                                     content_type=body.get("content_type"), data=data)
+        except attachments.AttachmentError as exc:
+            raise HTTPException(413, str(exc)) from exc
+        return saved
+
+    @app.get("/v1/mail-api/attachments/{attachment_id}")
+    def attachment_download(attachment_id: str,
+                            key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        from fastapi.responses import Response
+        try:
+            row, data = attachments.read(conn, key["tenant_id"], attachment_id)
+        except attachments.AttachmentError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return Response(content=data, media_type=row["content_type"], headers={
+            "Content-Disposition": f'attachment; filename="{row["filename"]}"',
+            "X-Postage-Sha256": row["sha256"] or "",
+        })
+
+    @app.get("/v1/mail-api/messages/{message_id}/attachments")
+    def attachment_list(message_id: str,
+                        key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        return {"attachments": attachments.for_message(conn, key["tenant_id"], message_id)}
+
+    # --------------------------------------------------------------- events
+    @app.get("/v1/mail-api/events")
+    def event_list(after: int = 0, address_id: str | None = None, limit: int = 100,
+                   key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        return events.since(conn, key["tenant_id"], after=after, address_id=address_id,
+                            limit=limit)
+
+    # ------------------------------------------------------ quarantine actions
+    @app.post("/v1/mail-api/messages/{message_id}/release")
+    def message_release(message_id: str, key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        return _set_status(conn, key, message_id, "received", "message.released")
+
+    @app.post("/v1/mail-api/messages/{message_id}/reject")
+    def message_reject(message_id: str, key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        return _set_status(conn, key, message_id, "rejected", "message.rejected")
 
     # --------------------------------------------------------------- webhooks
     @app.post("/v1/mail-api/webhooks", status_code=201)
@@ -646,6 +800,30 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
             return {"webhook": webhooks.disable(conn, key["tenant_id"], endpoint_id)}
         except webhooks.WebhookError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    @app.patch("/v1/mail-api/inboxes/{inbox_id}")
+    def inbox_update(inbox_id: str, body: dict,
+                     key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            address = addr.get(conn, key["tenant_id"], inbox_id)
+        except addr.AddressError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return addr.update_settings(conn, key["tenant_id"], address.id, body)
+
+    @app.post("/v1/mail-api/aliases/{alias_id}/targets", status_code=201)
+    def alias_target_add(alias_id: str, body: dict,
+                         key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return addr.add_alias_target(conn, key["tenant_id"], alias_id=alias_id,
+                                        address_id=body.get("address_id", ""))
+        except addr.AddressError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/v1/mail-api/aliases/{alias_id}/targets/{address_id}")
+    def alias_target_remove(alias_id: str, address_id: str,
+                            key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        return addr.remove_alias_target(conn, key["tenant_id"], alias_id=alias_id,
+                                        address_id=address_id)
 
     # ------------------------------------------------------- credentials & infra
     @app.post("/v1/mail-api/addresses/{address_id}/passwords", status_code=201)
@@ -720,6 +898,19 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
 
     return app
+
+
+def _set_status(conn: sqlite3.Connection, key: dict, message_id: str, status: str,
+                event: str) -> dict:
+    row = conn.execute("SELECT * FROM messages WHERE tenant_id = ? AND id = ?",
+                       (key["tenant_id"], message_id)).fetchone()
+    if not row:
+        raise HTTPException(404, f"no message {message_id}")
+    conn.execute("UPDATE messages SET status = ? WHERE id = ?", (status, message_id))
+    conn.commit()
+    events.emit(conn, key["tenant_id"], event, address_id=row["address_id"],
+                message_id=message_id, thread_id=row["thread_id"])
+    return {"message_id": message_id, "status": status}
 
 
 def _domain_or_404(conn: sqlite3.Connection, tenant_id: str, key: str) -> dict:

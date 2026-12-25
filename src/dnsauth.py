@@ -35,6 +35,8 @@ NS_NAMES = (
 )
 PUBLIC_IP = os.environ.get("POSTAGE_PUBLIC_IP", "203.0.113.10")
 DMARC_RUA = os.environ.get("POSTAGE_DMARC_RUA", "dmarc@postage.email")
+MTA_STS_MAX_AGE = os.environ.get("POSTAGE_MTA_STS_MAX_AGE", "604800")
+DKIM_SELECTORS_KEPT = int(os.environ.get("POSTAGE_DKIM_SELECTORS_KEPT", "2"))
 
 SOA_TTL = 3600
 DEFAULT_TTL = 3600
@@ -72,9 +74,13 @@ def ensure_zone(conn: sqlite3.Connection, domain: dict) -> dict:
         _put(conn, domain_id, apex, "NS", f"{ns}.")
     _put(conn, domain_id, apex, "MX", f"{mail_host}.", priority=10, purpose="mx")
     _put(conn, domain_id, apex, "TXT", f"v=spf1 mx a:{mail_host} -all", purpose="spf")
-    _put(conn, domain_id, f"_dmarc.{apex}", "TXT",
-         f"v=DMARC1; p=quarantine; adkim=s; aspf=s; rua=mailto:{DMARC_RUA}",
-         purpose="dmarc")
+    _put(conn, domain_id, f"_dmarc.{apex}", "TXT", dmarc_record(domain), purpose="dmarc")
+    # mta-sts tells a sender to refuse a downgrade; tls-rpt tells us when one happens.
+    # both are a txt record here and a policy file somewhere that terminates https.
+    _put(conn, domain_id, f"_mta-sts.{apex}", "TXT",
+         f"v=STSv1; id={domain.get('zone_serial', 1):014d}", purpose="mta-sts")
+    _put(conn, domain_id, f"_smtp._tls.{apex}", "TXT",
+         f"v=TLSRPTv1; rua=mailto:tlsrpt@{apex}", purpose="tls-rpt")
 
     key = active_key(conn, domain_id)
     if key:
@@ -82,6 +88,77 @@ def ensure_zone(conn: sqlite3.Connection, domain: dict) -> dict:
              dkimauth.dns_record(key["public_pem"]), purpose="dkim")
     conn.commit()
     return zone_snapshot(conn, domain_id)
+
+
+def dmarc_record(domain: dict) -> str:
+    """the policy is a decision, not a constant. p=none first, tighten when you can read
+    the reports; p=reject is only safe once spf and dkim both pass for everything you send."""
+    config = domain.get("config") or {}
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except Exception:
+            config = {}
+    policy = (config.get("dmarc_policy") or "quarantine").lower()
+    if policy not in ("none", "quarantine", "reject"):
+        policy = "quarantine"
+    parts = [f"v=DMARC1; p={policy}", "adkim=s", "aspf=s"]
+    pct = config.get("dmarc_pct")
+    if pct and int(pct) < 100:
+        parts.append(f"pct={int(pct)}")
+    rua = config.get("dmarc_rua") or DMARC_RUA
+    parts.append(f"rua=mailto:{rua}")
+    if config.get("dmarc_ruf"):
+        parts.append(f"ruf=mailto:{config['dmarc_ruf']}")
+    return "; ".join(parts)
+
+
+def set_dmarc_policy(conn: sqlite3.Connection, domain: dict, *, policy: str | None = None,
+                     pct: int | None = None, rua: str | None = None) -> dict:
+    config = domain.get("config") or {}
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except Exception:
+            config = {}
+    if policy:
+        if policy.lower() not in ("none", "quarantine", "reject"):
+            raise ValueError("dmarc policy is none, quarantine or reject")
+        config["dmarc_policy"] = policy.lower()
+    if pct is not None:
+        config["dmarc_pct"] = int(pct)
+    if rua:
+        config["dmarc_rua"] = rua
+    conn.execute("UPDATE domains SET config = ?, updated_at = ? WHERE id = ?",
+                 (json.dumps(config), now(), domain["id"]))
+    merged = {**domain, "config": config}
+    conn.execute("DELETE FROM dns_records WHERE domain_id = ? AND purpose = 'dmarc'",
+                 (domain["id"],))
+    _put(conn, domain["id"], f"_dmarc.{domain['name']}", "TXT", dmarc_record(merged),
+         purpose="dmarc")
+    bump_serial(conn, domain["id"])
+    conn.commit()
+    return {"record": dmarc_record(merged), "config": config}
+
+
+def mta_sts_policy(domain: dict) -> dict:
+    """the file that has to live at https://mta-sts.<domain>/.well-known/mta-sts.txt.
+
+    we generate it and serve it from the api; putting it behind https is the reverse
+    proxy's job, because a certificate is not something this process can obtain.
+    """
+    apex = domain["name"]
+    mail_host = domain.get("mail_host") or MAIL_HOST
+    body = "\n".join([
+        "version: STSv1",
+        "mode: testing" if not domain.get("mta_sts_enforce") else "mode: enforce",
+        f"mx: {mail_host}",
+        f"max_age: {MTA_STS_MAX_AGE}",
+        "",
+    ])
+    return {"url": f"https://mta-sts.{apex}/.well-known/mta-sts.txt",
+            "record": f"v=STSv1; id={domain.get('zone_serial', 1):014d}",
+            "policy": body}
 
 
 def active_key(conn: sqlite3.Connection, domain_id: str) -> dict | None:
@@ -95,10 +172,16 @@ def active_key(conn: sqlite3.Connection, domain_id: str) -> dict | None:
 def rotate_dkim(conn: sqlite3.Connection, domain: dict, selector: str | None = None) -> dict:
     """new key, new selector. the old one keeps verifying until it is dropped."""
     domain_id = domain["id"]
-    count = conn.execute(
-        "SELECT COUNT(*) AS n FROM dkim_keys WHERE domain_id = ?", (domain_id,)
-    ).fetchone()["n"]
-    selector = selector or f"p{count + 1}"
+    # selectors must never be reused: a resolver caches the old key under the old name,
+    # and re-issuing p2 with a different key breaks every message signed with the first.
+    existing = [row["selector"] for row in conn.execute(
+        "SELECT selector FROM dkim_keys WHERE domain_id = ?", (domain_id,)).fetchall()]
+    highest = 0
+    for name in existing:
+        tail = name[1:] if name[:1] == "p" else ""
+        if tail.isdigit():
+            highest = max(highest, int(tail))
+    selector = selector or f"p{highest + 1}"
     priv, pub = dkimauth.new_key()
     conn.execute("UPDATE dkim_keys SET active = 0 WHERE domain_id = ?", (domain_id,))
     conn.execute(
@@ -106,12 +189,26 @@ def rotate_dkim(conn: sqlite3.Connection, domain: dict, selector: str | None = N
         " created_at) VALUES (?,?,?,?,?,1,?)",
         (new_id("dkim"), domain_id, selector, priv, pub, now()),
     )
-    conn.execute("DELETE FROM dns_records WHERE domain_id = ? AND purpose = 'dkim'", (domain_id,))
     _put(conn, domain_id, f"{selector}._domainkey.{domain['name']}", "TXT",
          dkimauth.dns_record(pub), purpose="dkim")
+
+    # the previous selectors stay published, oldest dropped first. deleting a record the
+    # moment it rotates is how you invalidate mail that left the queue a minute ago.
+    live = conn.execute(
+        "SELECT id, selector FROM dkim_keys WHERE domain_id = ? AND selector != ?"
+        " ORDER BY created_at DESC, rowid DESC", (domain_id, selector)).fetchall()
+    stale = [row["id"] for row in live[DKIM_SELECTORS_KEPT - 1:]]
+    for key_id in stale:
+        conn.execute("DELETE FROM dkim_keys WHERE id = ?", (key_id,))
+    keep = [selector] + [row["selector"] for row in live[:DKIM_SELECTORS_KEPT - 1]]
+    placeholders = ",".join("?" for _ in keep)
+    conn.execute(
+        f"DELETE FROM dns_records WHERE domain_id = ? AND purpose = 'dkim' AND name NOT IN"
+        f" ({','.join('?' for _ in keep)})",
+        (domain_id, *[f"{sel}._domainkey.{domain['name']}" for sel in keep]))
     bump_serial(conn, domain_id)
     conn.commit()
-    return {"selector": selector, "record": dkimauth.dns_record(pub)}
+    return {"selector": selector, "record": dkimauth.dns_record(pub), "published": keep}
 
 
 def bump_serial(conn: sqlite3.Connection, domain_id: str) -> None:

@@ -487,6 +487,85 @@ def passwords(conn: sqlite3.Connection, tenant_id: str, address_id: str) -> list
     return [dict(r) for r in rows]
 
 
+SETTINGS_KEYS = ("display_name", "reply_to", "signature_id", "metadata", "timezone",
+                 "forward_to", "auto_reply")
+
+
+def update_settings(conn: sqlite3.Connection, tenant_id: str, address_id: str,
+                    patch: dict) -> dict:
+    """per-inbox settings live in the address's config, not in new columns.
+
+    the point of a key-value bag here is that an inbox is a product surface that keeps
+    growing (display name, default signature, reply-to, metadata for the caller's own
+    records) and none of it needs a migration to add.
+    """
+    row = conn.execute("SELECT * FROM addresses WHERE tenant_id = ? AND id = ?",
+                       (tenant_id, address_id)).fetchone()
+    if not row:
+        raise AddressError(f"no address {address_id}")
+    config = json.loads(row["config"] or "{}")
+    for key in SETTINGS_KEYS:
+        if key in patch:
+            if patch[key] in (None, ""):
+                config.pop(key, None)
+            else:
+                config[key] = patch[key]
+    label = patch.get("label", row["label"])
+    status = patch.get("status", row["status"])
+    if status not in ("active", "paused", "disabled"):
+        raise AddressError(f"{status} is not a status")
+    conn.execute("UPDATE addresses SET config = ?, label = ?, status = ?, updated_at = ?"
+                 " WHERE tenant_id = ? AND id = ?",
+                 (json.dumps(config), label, status, now(), tenant_id, address_id))
+    conn.commit()
+    return get(conn, tenant_id, address_id).to_dict()
+
+
+def add_alias_target(conn: sqlite3.Connection, tenant_id: str, *, alias_id: str,
+                     address_id: str) -> dict:
+    """make a distribution alias: mail to it lands on this inbox too.
+
+    the alias already has a parent, which stays the primary. this adds fan-out, and it is
+    the only place in the taxonomy where one address intentionally means several mailboxes.
+    """
+    alias = get(conn, tenant_id, alias_id)
+    if alias.kind != "alias":
+        raise AddressError(f"a {alias.kind} cannot fan out; only an alias can")
+    target = get(conn, tenant_id, address_id)
+    if target.kind not in ("inbox",):
+        raise AddressError(f"a {target.kind} cannot receive a copy; point at an inbox")
+    conn.execute("INSERT OR IGNORE INTO alias_targets (alias_id, address_id, created_at)"
+                 " VALUES (?,?,?)", (alias.id, target.id, now()))
+    conn.commit()
+    return {"alias": alias.address, "targets": [a.address for a in alias_target_objects(conn, tenant_id, alias.id)]}
+
+
+def alias_target_objects(conn: sqlite3.Connection, tenant_id: str, alias_id: str) -> list:
+    rows = conn.execute(
+        "SELECT address_id FROM alias_targets WHERE alias_id = ? ORDER BY created_at",
+        (alias_id,)).fetchall()
+    out = []
+    for row in rows:
+        found = get(conn, tenant_id, row["address_id"])
+        if found:
+            out.append(found)
+    return out
+
+
+def alias_targets(conn: sqlite3.Connection, alias_id: str) -> list[str]:
+    return [r["address_id"] for r in conn.execute(
+        "SELECT address_id FROM alias_targets WHERE alias_id = ? ORDER BY created_at",
+        (alias_id,)).fetchall()]
+
+
+def remove_alias_target(conn: sqlite3.Connection, tenant_id: str, *, alias_id: str,
+                        address_id: str) -> dict:
+    conn.execute("DELETE FROM alias_targets WHERE alias_id = ? AND address_id = ?",
+                 (alias_id, address_id))
+    conn.commit()
+    return {"alias": alias_id, "targets": alias_targets(conn, alias_id)}
+
+
 def quota(conn: sqlite3.Connection, address_id: str) -> dict:
     """what this mailbox is actually using, straight from the store it lives in."""
     row = conn.execute(

@@ -1,0 +1,98 @@
+# what they ship, what we ship
+
+two references, read on 2026-12-25:
+
+* **agentmail** — `docs.agentmail.to`. The documentation is public and specific, so the
+  right-hand columns below are what their docs say, not what a landing page claims.
+* **openmail** — `openmail.sh/email-for-ai-agents`. Only public pages were readable. Where
+  the column says *unverified* it means the marketing implies it and no documentation
+  confirmed it. Treat those as questions, not features.
+
+the point of this file is not to keep score. it is to say, line by line, which of these we
+run ourselves, which we have and they do not, and which ones are genuinely still missing.
+
+## inbox
+
+| capability | agentmail | openmail | postage |
+|---|---|---|---|
+| create / read / list / delete an inbox | yes | yes ("one CLI command or API call") | yes — `postage inbox new`, `/v1/mail-api/inboxes` |
+| inbox on your own domain, or a subdomain of it | yes | yes ("its own address on your domain") | yes — `domain add`, agent subdomain in `recipes` |
+| change the main address; the old one becomes an alias | yes | unverified | **no** — an address change is a new address today |
+| aliases per inbox (max 5 at agentmail) | yes | unverified | yes, unlimited and as first-class objects |
+| per-inbox signature, applied to sends, replies and drafts | yes (text 1k / html 4k) | unverified | yes, tenant-level signature with per-agent ref; inbox-level default still to wire |
+| per-inbox metadata (your own key/values) | yes (256 keys) | unverified | yes — `PATCH /inboxes/{id}` writes `config` |
+| display name | yes | unverified | yes (setting stored; used when we build the From header) |
+| deactivate an inbox, optionally scheduled | yes | unverified | yes — `status: paused / disabled`, scheduled not yet |
+| inbox-scoped API keys | yes | unverified | **no** — SMTP passwords are per-inbox, API keys are per-tenant |
+| IMAP / SMTP credentials for a human client | yes (12 endpoints) | unverified | SMTP yes (587 + STARTTLS), **IMAP no** |
+
+## reading mail
+
+| capability | agentmail | openmail | postage |
+|---|---|---|---|
+| threads as a first-class object | yes | unverified | yes — `In-Reply-To` + the whole `References` chain |
+| list messages with filters | yes | unverified | yes — inbox, direction, thread, label, unread, archived, `q` |
+| search | yes | unverified | yes — subject, body, sender, recipients (`LIKE`, no index yet) |
+| pagination | yes (page tokens) | unverified | yes — keyset on `rowid`, so a new message cannot shift a page |
+| read / unread state | yes | unverified | yes — `PATCH /messages/{id}` |
+| labels | yes (manual + "smart labels") | unverified | manual yes; **no automatic labelling** |
+| archive | yes | unverified | yes |
+| attachments on a received message | yes, downloadable | unverified | yes — extracted to disk, `GET /attachments/{id}` |
+| metrics (sent / received / bounced) | yes | unverified | yes — `/v1/mail-api/metrics` |
+| a durable event log you can poll | yes (polling endpoints) | unverified | yes — `GET /v1/mail-api/events?after=<seq>` |
+| push on arrival | webhooks + websockets | webhooks (implied) | webhooks, HMAC-signed; **no websockets** |
+
+## composing
+
+| capability | agentmail | openmail | postage |
+|---|---|---|---|
+| send with cc / bcc | yes | "send approved mail" | yes — bcc never written into headers |
+| reply / reply-all / forward helpers | yes | unverified | reply yes (thread + `In-Reply-To`); forward as a rule, not a verb |
+| drafts, editable | yes | unverified | yes — `draft new / show / send / discard` |
+| scheduled send | yes | unverified | yes — `--at`, queued with `scheduled` status |
+| a human review gate before sending | — | yes ("approved mail") | yes — `requires_review`, `/send-jobs/{id}/approve` |
+| attachments on send | yes | unverified | yes — upload then reference, carried through the draft |
+| idempotency keys | yes | unverified | yes — `idempotency_key` on send |
+| mailing lists (subscribe / broadcast) | yes (4 endpoints) | unverified | **no** |
+
+## the parts a vendor cannot sell you
+
+| capability | agentmail | openmail | postage |
+|---|---|---|---|
+| runs its own SMTP on port 25 | no | no | yes |
+| authoritative DNS for your zone | no | no | yes — our process answers the query |
+| DKIM keys we generate, rotate, and publish | no | no | yes, with the previous selector kept published |
+| DMARC policy you can tighten per domain | no | no | yes — `dns policy --dmarc reject` |
+| MTA-STS record and policy text | no | no | yes — record published, policy generated |
+| TLS-RPT reporting address | no | no | yes |
+| scoped DNS write API (record types, names, ttl) | no | no | yes — separate key, refuses what it should |
+| register the domain itself | no | no | yes — registrar adapters, Spaceship / Porkbun |
+| six address kinds kept as separate objects | partial (inbox + alias) | partial (inbox) | yes — inbox, alias, relay, masked, temp, catch-all |
+| a distribution alias (one address, several inboxes) | no | no | yes |
+| catch-all with per-domain policy | no | no | yes |
+| quarantine, then release or reject | unverified | unverified | yes |
+| delivery between our own inboxes without the network | n/a | n/a | yes — local delivery, same thread |
+
+## what is honestly still missing
+
+in order of how much it would cost to add:
+
+1. **IMAP or JMAP.** the biggest gap. an agent is fine with this API; a human who wants a
+   mail client is not. JMAP is the smaller, better-shaped job.
+2. **inbox-scoped API keys and address changes.** both are containment problems, not
+   features: today a tenant key can touch every inbox, and renaming an address means
+   creating a new one.
+3. **websockets.** a webhook needs a public url; a websocket does not.
+4. **mailing lists** (subscribe, unsubscribe, broadcast) — agentmail has them, and for a
+   product like satchelize they are the obvious next verb after "send".
+5. **automatic labelling.** "smart labels" is an ML feature; a rules table would get most
+   of the value for none of the model.
+6. **virus scanning.** we score injection attempts, we do not scan binaries.
+7. **calendar, browsers, orgs/pods/SCIM, an MCP server, a UI.** all real, none of them mail.
+
+## the honest summary
+
+for the inbox surface an agent actually uses — read, thread, label, search, draft, attach,
+send, be told — we are at parity or better, and we own every layer underneath it. the gap
+that matters is IMAP/JMAP, because it is the one thing a vendor gives you that you cannot
+build by adding an endpoint.

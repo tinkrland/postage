@@ -32,6 +32,9 @@ the work. when behaviour changes, both move in the same commit.
     providers.py             registrar facts. no email vendors any more
     sending.py               build, sign, store, queue; ingest for inbound
     mime.py                  build/parse, and the text/html helpers everyone shares
+    attachments.py           bytes on disk, a safe label, and a path that cannot escape
+    drafts.py                compose now, send later, through the same send path
+    events.py                the ordered log an agent polls instead of missing things
     webhooks.py              signed push of inbound mail, with retries and a dead letter
     trust.py                 injection scoring and otp extraction
   tests/
@@ -42,6 +45,8 @@ the work. when behaviour changes, both move in the same commit.
     test_smtp_e2e.py         real sockets: inbound, submission, starttls, signed delivery
     test_threading.py        in-reply-to, references chains, and an agent's own replies
     test_webhooks.py         real http receiver: signature, retries, dead letters
+    test_inbox_features.py   read state, labels, keyset paging, drafts, attachments,
+                             event cursor, distribution aliases, zone policy
   journal/
     01-address-taxonomy.md   why five kinds and not one with flags
     02-domains-and-dns-scope.md  the zone is ours, so the scope is enforceable
@@ -50,4 +55,5 @@ the work. when behaviour changes, both move in the same commit.
     05-satchel-integration.md    how /contact/email maps onto these endpoints
     06-running-a-mail-server.md  what owning this actually costs
     07-conversations-and-push.md why a thread is the unit, and why webhooks beat polling
+    08-parity-is-the-floor.md    what an agentmail-shaped inbox taught us, and what it cannot
   prototype-node/            the first spike, reference only, not imported

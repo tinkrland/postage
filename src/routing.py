@@ -31,6 +31,7 @@ class Route:
     deliver_to: str | None = None   # address id, or an external mailbox
     agent_ref: str | None = None
     reply_via: str | None = None    # keep replies on the relay/mask that received them
+    extra_inboxes: list[str] = field(default_factory=list)  # a distribution alias
     forwards: list[dict] = field(default_factory=list)
     reason: str = ""
     trace: list[str] = field(default_factory=list)
@@ -44,6 +45,7 @@ class Route:
             "deliver_to": self.deliver_to,
             "agent_ref": self.agent_ref,
             "reply_via": self.reply_via,
+            "extra_inboxes": self.extra_inboxes,
             "forwards": self.forwards,
             "reason": self.reason,
             "trace": self.trace,
@@ -121,10 +123,14 @@ def resolve(conn: sqlite3.Connection, tenant_id: str, recipient: str) -> Route:
                 return Route(recipient, "drop", match.kind, address_id=match.id,
                              reason="parent inbox missing", trace=trace)
             trace.append(f"{match.kind} -> inbox {parent.address}")
+            extra = addr.alias_targets(conn, match.id)
+            if extra:
+                trace.append(f"distribution alias: {len(extra)} more inboxes")
             return Route(
                 recipient, "deliver", match.kind, address_id=match.id,
                 deliver_to=parent.id, agent_ref=parent.agent_ref,
                 reply_via=match.address if match.kind == "relay" else None,
+                extra_inboxes=[target for target in extra if target != parent.id],
                 forwards=forwards,
                 reason=f"{match.kind} for {parent.address}", trace=trace,
             )

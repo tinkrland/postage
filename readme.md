@@ -114,6 +114,25 @@ the body is frozen at enqueue time, so a retry tomorrow sends what happened toda
 off 2, 4, 8, 16, 32 minutes and stop after six attempts. plaintext http is refused off
 loopback: a webhook carrying someone's mail is not the place for it.
 
+## what an agent gets from an inbox
+
+read it, thread it, label it, search it, draft in it, attach to it, send from it, and be
+told when it changes:
+
+```bash
+postage message list --inbox ava@agents.satchelpost.dev --unread --q invoice
+postage message mark msg_… --read --label finance
+postage draft new --from ava@agents.satchelpost.dev --to dana@example.com \
+        --subject "your quote" --text "attached" --attachment att_…
+postage draft send drf_… --review          # a human approves before it leaves
+postage events --after 41                  # everything since the last thing you saw
+postage metrics --inbox ava@agents.satchelpost.dev
+```
+
+attachments are extracted on arrival and streamed on `GET /v1/mail-api/attachments/{id}`.
+the name the sender chose is a label, never a path. `features.md` is the line-by-line
+comparison with agentmail and openmail, including the seven things still missing.
+
 ## conversations, not messages
 
 a reply joins the thread its `In-Reply-To` names, or failing that the last id in its
@@ -135,7 +154,8 @@ nothing per address. a $5 vps holds thousands of inboxes. what you pay instead:
 ## what is not here yet
 
 imap and jmap (agents use the api and smtp; a human who wants a mail client needs one of
-those), spam filtering beyond the trust score, multi-node delivery, and a ui. the starttls
+those), mailing lists, automatic labelling, virus scanning, spam filtering beyond the trust
+score, multi-node delivery, and a ui. `features.md` tracks each of these honestly. the starttls
 certificate is loaded from disk, not obtained: there is no acme client here, so a public
 submission port wants a real certificate pointed at by `POSTAGE_TLS_CERT`. the tests
 cover the mail path end to end over real sockets, including dkim verification on the far

@@ -35,9 +35,17 @@ def strip_html(html: str = "") -> str:
 def build(*, sender: str, to: list[str], cc: list[str] | None = None, subject: str = "",
           text: str = "", html: str = "", headers: dict | None = None,
           in_reply_to: str | None = None, references: list[str] | None = None,
-          message_id: str | None = None) -> tuple[str, str]:
+          message_id: str | None = None, bcc: list[str] | None = None,
+          attachments: list[dict] | None = None) -> tuple[str, str]:
+    """build the message an smtp server will accept.
+
+    bcc is deliberately never written into the headers: the envelope carries it, and a
+    Bcc line in the message is the classic way to leak a recipient list. attachments wrap
+    the whole thing in multipart/mixed, because a mail client that sees a file inside
+    multipart/alternative shows it as text.
+    """
     cc = cc or []
-    boundary = f"postage_{uuid.uuid4().hex}"
+    attachments = attachments or []
     domain = sender.split("@")[-1] if "@" in sender else "postage.local"
     mid = message_id or f"<{uuid.uuid4().hex}@{domain}>"
     lines = [
@@ -58,6 +66,8 @@ def build(*, sender: str, to: list[str], cc: list[str] | None = None, subject: s
     lines.append("MIME-Version: 1.0")
     for key, value in (headers or {}).items():
         lines.append(f"{key}: {value}")
+
+    boundary = f"postage_{uuid.uuid4().hex}"
     lines.append(f'Content-Type: multipart/alternative; boundary="{boundary}"')
     lines.append("")
     lines.append(f"--{boundary}")
@@ -72,8 +82,36 @@ def build(*, sender: str, to: list[str], cc: list[str] | None = None, subject: s
         lines.append("")
         lines.append(_b64(html))
     lines.append(f"--{boundary}--")
+
+    if attachments:
+        mixed = f"postage_{uuid.uuid4().hex}"
+        head, _, body = "\r\n".join(lines).partition("\r\n\r\n")
+        head = head.replace(f'Content-Type: multipart/alternative; boundary="{boundary}"',
+                            f'Content-Type: multipart/mixed; boundary="{mixed}"')
+        out = [head, "", f"--{mixed}", f'Content-Type: multipart/alternative; boundary="{boundary}"', ""]
+        out.extend(body.split("\r\n"))
+        for attachment in attachments:
+            data = attachment.get("data") or b""
+            if isinstance(data, str):
+                data = data.encode()
+            filename = attachment.get("filename") or "attachment"
+            out.append(f"--{mixed}")
+            out.append(f'Content-Type: {attachment.get("content_type") or "application/octet-stream"}')
+            out.append("Content-Transfer-Encoding: base64")
+            out.append(f'Content-Disposition: attachment; filename="{filename}"')
+            out.append("")
+            out.append(_b64_bytes(data))
+        out.append(f"--{mixed}--")
+        out.append("")
+        return "\r\n".join(out), mid
+
     lines.append("")
     return "\r\n".join(lines), mid
+
+
+def _b64_bytes(data: bytes) -> str:
+    raw = base64.b64encode(data).decode("ascii")
+    return "\n".join(raw[i:i + 76] for i in range(0, len(raw), 76))
 
 
 def _clean_id(value: str | None) -> str | None:

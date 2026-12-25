@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS domains (
   dns_control     INTEGER NOT NULL DEFAULT 0,
   mail_host       TEXT,                              -- the hostname we receive mail on
   zone_serial     INTEGER NOT NULL DEFAULT 1,
+  config          TEXT NOT NULL DEFAULT '{}',        -- dmarc policy, mta-sts mode, the rest
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   UNIQUE (tenant_id, name)
@@ -209,7 +210,78 @@ CREATE TABLE IF NOT EXISTS messages (
   attachments     TEXT NOT NULL DEFAULT '[]',
   via             TEXT,
   raw             TEXT,
+  read_at         TEXT,
+  labels          TEXT NOT NULL DEFAULT '[]',
+  archived        INTEGER NOT NULL DEFAULT 0,
   created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS messages_inbox ON messages (tenant_id, address_id, created_at);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id, created_at);
+
+-- an attachment is bytes on disk plus the row that describes them. the row is what an
+-- agent reads; the path is what the download endpoint streams.
+CREATE TABLE IF NOT EXISTS attachments (
+  id           TEXT PRIMARY KEY,
+  tenant_id    TEXT NOT NULL,
+  message_id   TEXT,
+  draft_id     TEXT,
+  filename     TEXT NOT NULL,
+  content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  size         INTEGER NOT NULL DEFAULT 0,
+  sha256       TEXT,
+  path         TEXT NOT NULL,
+  inline       INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS attachments_message ON attachments (message_id);
+
+-- a draft is a message that has not happened yet. it is its own row because an agent
+-- edits it, a human approves it, and only then does it become a send job.
+CREATE TABLE IF NOT EXISTS drafts (
+  id           TEXT PRIMARY KEY,
+  tenant_id    TEXT NOT NULL,
+  address_id   TEXT NOT NULL,
+  to_addrs     TEXT NOT NULL DEFAULT '[]',
+  cc_addrs     TEXT NOT NULL DEFAULT '[]',
+  bcc_addrs    TEXT NOT NULL DEFAULT '[]',
+  subject      TEXT NOT NULL DEFAULT '',
+  text         TEXT NOT NULL DEFAULT '',
+  html         TEXT,
+  in_reply_to  TEXT,
+  refs         TEXT NOT NULL DEFAULT '[]',
+  attachments  TEXT NOT NULL DEFAULT '[]',
+  scheduled_at TEXT,
+  status       TEXT NOT NULL DEFAULT 'draft',   -- draft | sent | discarded
+  send_job_id  TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+
+-- the event log is the polling fallback for an agent that cannot hold a webhook open.
+-- one monotonically increasing id per tenant means "give me everything after 41" works.
+CREATE TABLE IF NOT EXISTS events (
+  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+  id         TEXT NOT NULL UNIQUE,
+  tenant_id  TEXT NOT NULL,
+  address_id TEXT,
+  type       TEXT NOT NULL,
+  message_id TEXT,
+  thread_id  TEXT,
+  payload    TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS events_tenant ON events (tenant_id, seq);
+
+-- an alias usually points at one inbox. a distribution alias points at several, which is
+-- the one place where fan-out is the whole point of the address.
+CREATE TABLE IF NOT EXISTS alias_targets (
+  alias_id   TEXT NOT NULL,
+  address_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (alias_id, address_id)
 );
 
 CREATE TABLE IF NOT EXISTS send_jobs (
@@ -315,10 +387,17 @@ _ADDED_COLUMNS = {
     "domains": {
         "mail_host": "TEXT",
         "zone_serial": "INTEGER NOT NULL DEFAULT 1",
+        "config": "TEXT NOT NULL DEFAULT '{}'",
     },
     "messages": {
         "raw": "TEXT",
         "refs": "TEXT NOT NULL DEFAULT '[]'",
+        "read_at": "TEXT",
+        "labels": "TEXT NOT NULL DEFAULT '[]'",
+        "archived": "INTEGER NOT NULL DEFAULT 0",
+    },
+    "webhook_endpoints": {
+        "address_id": "TEXT",
     },
 }
 

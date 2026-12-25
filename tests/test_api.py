@@ -96,7 +96,12 @@ def test_zone_is_ours_and_answers(client):
     zone_after = client.get(f"/v1/dns-api/domains/{domain_id}/zone",
                             headers=h(client.dns_key)).json()
     dkim_names = [r["name"] for r in zone_after["zone"]["records"] if r["purpose"] == "dkim"]
-    assert dkim_names == ["p2._domainkey.zone.dev"], "rotation must leave one published key"
+    # rotation publishes the new selector and keeps the previous one resolvable, because
+    # a message signed a minute before the rotation still has to verify after it
+    assert set(dkim_names) == {"p1._domainkey.zone.dev", "p2._domainkey.zone.dev"}
+    active = [r["name"] for r in zone_after["zone"]["records"]
+              if r["purpose"] == "dkim" and rotated["selector"] in r["name"]]
+    assert active == ["p2._domainkey.zone.dev"]
 
 
 # --------------------------------------------------------------------------- dns scope
