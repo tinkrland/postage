@@ -144,6 +144,38 @@ CREATE TABLE IF NOT EXISTS signatures (
   updated_at  TEXT NOT NULL
 );
 
+-- a webhook is how an agent learns a message arrived without polling. the payload is
+-- frozen at enqueue time so a retry tomorrow sends what happened today.
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+  id         TEXT PRIMARY KEY,
+  tenant_id  TEXT NOT NULL,
+  url        TEXT NOT NULL,
+  secret     TEXT NOT NULL,
+  events     TEXT NOT NULL DEFAULT '["message.received"]',
+  label      TEXT,
+  status     TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  disabled_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id            TEXT PRIMARY KEY,
+  tenant_id     TEXT NOT NULL,
+  endpoint_id   TEXT NOT NULL,
+  event         TEXT NOT NULL,
+  message_id    TEXT,
+  payload       TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'pending',   -- pending | delivered | failed | dead
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT,
+  last_error    TEXT,
+  last_status   INTEGER,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS webhook_due ON webhook_deliveries (status, next_attempt_at);
+
 CREATE TABLE IF NOT EXISTS threads (
   id              TEXT PRIMARY KEY,
   tenant_id       TEXT NOT NULL,
@@ -169,6 +201,7 @@ CREATE TABLE IF NOT EXISTS messages (
   html            TEXT,
   message_id      TEXT,
   in_reply_to     TEXT,
+  refs            TEXT NOT NULL DEFAULT '[]',
   status          TEXT NOT NULL DEFAULT 'received',
   trust_score     REAL,
   trust_verdict   TEXT,
@@ -285,6 +318,7 @@ _ADDED_COLUMNS = {
     },
     "messages": {
         "raw": "TEXT",
+        "refs": "TEXT NOT NULL DEFAULT '[]'",
     },
 }
 

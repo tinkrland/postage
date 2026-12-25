@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from . import addresses as addr
+from . import addresses as addr, webhooks
 from . import domains as dom
 from . import recipes, routing, sending
 from .config import SURFACES, hash_key, ingest_secret, key_surface
@@ -572,7 +572,8 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
                 requires_review=bool(body.get("requires_review")),
                 idempotency_key=body.get("idempotency_key"),
                 signature_id=body.get("signature_id"),
-                in_reply_to=body.get("in_reply_to"))
+                in_reply_to=body.get("in_reply_to"),
+                references=body.get("references"))
         except (sending.SendError, addr.AddressError) as exc:
             raise HTTPException(400, str(exc)) from exc
         audit(conn, key["tenant_id"], "message.send", actor=key["actor"], surface="mail_api",
@@ -593,11 +594,57 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
                      key: dict = Depends(surface_auth("mail_api", "mail:read"))):
         return {"messages": sending.messages(conn, key["tenant_id"], address_id=address_id, limit=limit)}
 
+    @app.get("/v1/mail-api/threads")
+    def thread_list(address_id: str | None = None, limit: int = 50,
+                    key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        return {"threads": sending.threads(conn, key["tenant_id"], address_id=address_id,
+                                           limit=limit)}
+
     @app.get("/v1/mail-api/threads/{thread_id}")
     def thread_get(thread_id: str, key: dict = Depends(surface_auth("mail_api", "mail:read"))):
         try:
             return sending.thread(conn, key["tenant_id"], thread_id)
         except sending.SendError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    # --------------------------------------------------------------- webhooks
+    @app.post("/v1/mail-api/webhooks", status_code=201)
+    def webhook_create(body: dict, key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            created = webhooks.add_endpoint(
+                conn, key["tenant_id"], url=body.get("url", ""),
+                events=body.get("events"), label=body.get("label"))
+        except webhooks.WebhookError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        audit(conn, key["tenant_id"], "webhook.add", actor=key["actor"], surface="mail_api",
+              target=created["id"], detail={"url": created["url"]})
+        return {"webhook": created,
+                "note": "the secret is shown once; verify X-Postage-Signature against it"}
+
+    @app.get("/v1/mail-api/webhooks")
+    def webhook_list(key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        return {"webhooks": webhooks.list_endpoints(conn, key["tenant_id"])}
+
+    @app.post("/v1/mail-api/webhooks/{endpoint_id}/test")
+    def webhook_test(endpoint_id: str,
+                     key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return webhooks.send_test(conn, key["tenant_id"], endpoint_id)
+        except webhooks.WebhookError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/v1/mail-api/webhooks/{endpoint_id}/deliveries")
+    def webhook_deliveries(endpoint_id: str, limit: int = 50,
+                           key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        return {"deliveries": webhooks.deliveries(conn, key["tenant_id"],
+                                                  endpoint_id=endpoint_id, limit=limit)}
+
+    @app.delete("/v1/mail-api/webhooks/{endpoint_id}")
+    def webhook_disable(endpoint_id: str,
+                        key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return {"webhook": webhooks.disable(conn, key["tenant_id"], endpoint_id)}
+        except webhooks.WebhookError as exc:
             raise HTTPException(404, str(exc)) from exc
 
     # ------------------------------------------------------- credentials & infra

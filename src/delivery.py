@@ -19,7 +19,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 
-from . import dnsauth, dkimauth
+from . import dnsauth, tls, dkimauth
 from .db import new_id, now, row_to_dict
 
 SMARTHOST = os.environ.get("POSTAGE_SMARTHOST")            # host:port, optional
@@ -81,6 +81,18 @@ def queue(conn: sqlite3.Connection, tenant_id: str, *, message_id: str,
             "SELECT * FROM outbound_queue WHERE id = ?", (qid,)).fetchone()))
     conn.commit()
     return out
+
+
+def flush_all(conn: sqlite3.Connection, tenant_id: str, limit: int = 50) -> dict:
+    """everything that is due: outbound mail, then the webhooks that report on it.
+
+    one call for cron. an agent that is waiting on a webhook does not care whether the
+    message left here or arrived here, only that the queue behind it moved.
+    """
+    from . import webhooks
+    mail = flush(conn, tenant_id, limit=limit)
+    hooks = webhooks.deliver_due(conn, tenant_id, limit=limit)
+    return {"mail": [r.__dict__ for r in mail], "webhooks": hooks}
 
 
 def pending(conn: sqlite3.Connection, tenant_id: str, limit: int = 50) -> list[dict]:
@@ -159,6 +171,14 @@ def _deliver_one(conn: sqlite3.Connection, tenant_id: str, row: dict, raw: bytes
         try:
             with smtplib.SMTP(host, PORT, timeout=TIMEOUT) as smtp:
                 smtp.ehlo(dnsauth.MAIL_HOST)
+                if smtp.has_extn("starttls"):
+                    try:
+                        smtp.starttls(context=tls.client_context())
+                        smtp.ehlo(dnsauth.MAIL_HOST)
+                    except Exception:
+                        # opportunistic means exactly that: a peer that cannot upgrade
+                        # still gets the message, and dkim is what proves it was ours
+                        pass
                 code, _ = smtp.mail(mail_from)
                 if code != 250:
                     last = Attempt(rcpt, "deferred", f"mail from refused {code}", host, code)

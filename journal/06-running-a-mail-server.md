@@ -45,10 +45,15 @@ already be listed, and that is not something a code change fixes.
   bayes layer to stop it.
 * **single node.** sqlite, one process, one disk. fine for thousands of inboxes, not for
   a second datacenter. the schema is portable to postgres when that day comes.
-* **no smtp tls on :25.** opportunistic tls inbound is not wired up; submission is where
-  credentials go, and that listener should be behind starttls before it faces the internet.
+* **the certificate is yours to provide.** starttls runs on both listeners, and submission
+  refuses AUTH until the upgrade. but nothing here fetches a certificate: a self-signed one
+  is fine between servers (opportunistic tls does not verify) and useless on a public
+  submission port, where every client checks. point `POSTAGE_TLS_CERT` at a real pair.
 * **attachments** are stored as text with the raw message; large binaries want object
   storage instead.
+* **a webhook that nobody answers** is retried for about an hour and then dropped into
+  `webhook_deliveries` as `dead`. there is no replay command yet; the payload is there in
+  the table when you want one.
 
 ## the three things that stop a first boot
 
@@ -67,7 +72,7 @@ learned by running it on a fresh vm, in this order:
 
 | when | what |
 |---|---|
-| every minute | `postage queue flush` (retries with backoff, gives up after 6 attempts) |
+| every minute | `postage queue drain` (mail, then webhooks; backoff, gives up after 6) |
 | hourly | `postage temp gc` to drop expired throwaway mailboxes |
 | monthly | check the blocklists, rotate dkim (`POST /v1/dns-api/…/dkim/rotate`) |
 | before rotating dkim | publish the new selector, wait a week, then retire the old one |

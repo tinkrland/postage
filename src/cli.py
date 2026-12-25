@@ -13,7 +13,7 @@ import sys
 from . import addresses as addr
 from . import delivery, dnsauth
 from . import domains as dom
-from . import recipes, routing, sending
+from . import recipes, routing, sending, tls, webhooks
 from .config import SURFACES, ensure_tenant, mint_key
 from .db import audit, connect
 from .policy import authorize, get_policy, set_policy
@@ -72,7 +72,26 @@ def build_parser() -> argparse.ArgumentParser:
     dnsp.add_argument("--host", default="0.0.0.0")
 
     queue = sub.add_parser("queue", help="outbound delivery queue")
-    queue.add_argument("queue_cmd", choices=["flush", "status"])
+    queue.add_argument("queue_cmd", choices=["flush", "status", "drain"])
+
+    tls_parser = sub.add_parser("tls", help="the starttls certificate")
+    tls_parser.add_argument("tls_cmd", choices=["init", "show"])
+    tls_parser.add_argument("--host", default=dnsauth.MAIL_HOST)
+    tls_parser.add_argument("--days", type=int, default=365)
+    tls_parser.add_argument("--force", action="store_true")
+
+    hook = sub.add_parser("webhook", help="inbound mail pushed to a url")
+    hook.add_argument("webhook_cmd",
+                      choices=["add", "list", "test", "deliveries", "flush", "disable"])
+    hook.add_argument("--url")
+    hook.add_argument("--events", help="comma separated; default message.received")
+    hook.add_argument("--label")
+    hook.add_argument("--endpoint-id")
+    hook.add_argument("--limit", type=int, default=50)
+
+    threads_parser = sub.add_parser("threads", help="conversations, newest first")
+    threads_parser.add_argument("--address")
+    threads_parser.add_argument("--limit", type=int, default=50)
 
     pw = sub.add_parser("password", help="smtp credentials for an inbox")
     pwsub = pw.add_subparsers(dest="password_cmd", required=True)
@@ -285,8 +304,41 @@ def main(argv: list[str] | None = None) -> int:
             out({"flushed": len(results),
                  "results": [{"message_id": r.message_id, "delivered": r.delivered,
                               "attempts": [a.__dict__ for a in r.attempts]} for r in results]})
+        elif args.queue_cmd == "drain":
+            out(delivery.flush_all(conn, tenant_id))
         else:
             out(delivery.report(conn, tenant_id))
+        return 0
+
+    if args.cmd == "tls":
+        if args.tls_cmd == "init":
+            out(tls.generate(args.host, days=args.days, force=args.force))
+        else:
+            out(tls.describe())
+        return 0
+
+    if args.cmd == "webhook":
+        if args.webhook_cmd == "add":
+            out(webhooks.add_endpoint(conn, tenant_id, url=args.url,
+                                      events=(args.events or "message.received").split(","),
+                                      label=args.label))
+        elif args.webhook_cmd == "list":
+            out({"webhooks": webhooks.list_endpoints(conn, tenant_id)})
+        elif args.webhook_cmd == "test":
+            out(webhooks.send_test(conn, tenant_id, args.endpoint_id))
+        elif args.webhook_cmd == "deliveries":
+            out({"deliveries": webhooks.deliveries(conn, tenant_id,
+                                                   endpoint_id=args.endpoint_id,
+                                                   limit=args.limit)})
+        elif args.webhook_cmd == "flush":
+            out(webhooks.deliver_due(conn, tenant_id))
+        else:
+            out(webhooks.disable(conn, tenant_id, args.endpoint_id))
+        return 0
+
+    if args.cmd == "threads":
+        out({"threads": sending.threads(conn, tenant_id, address_id=args.address,
+                                        limit=args.limit)})
         return 0
 
     if args.cmd == "password":
@@ -435,18 +487,14 @@ def main(argv: list[str] | None = None) -> int:
             if not decision.allowed:
                 out({"refused": decision.to_dict()})
                 return 2
-            client = for_provider(domain["dns_provider"], None, None)
-            provider_result = client.upsert_record(domain["name"], record)
             stored = dom.write_records(conn, domain, [{**record, "source": "api"}])
-            out({"written": stored, "provider": provider_result,
+            out({"written": stored, "served_by": "postage",
                  "health": dom.refresh_health(conn, domain)})
             return 0
         if args.dns_cmd == "verify":
-            client = for_provider(domain["dns_provider"], None, None)
-            report = client.verify(domain["name"])
+            report = dnsauth.verify_zone(conn, domain)
             dom.refresh_health(conn, domain)
-            out({"domain": domain["name"], "verification": report,
-                 "mode": "live" if client.live else "simulate"})
+            out({"domain": domain["name"], "verification": report, "served_by": "postage"})
             return 0
         if args.dns_cmd == "delete":
             row = conn.execute("SELECT * FROM dns_records WHERE id = ? AND domain_id = ?",
@@ -457,11 +505,9 @@ def main(argv: list[str] | None = None) -> int:
             if not decision.allowed:
                 out({"refused": decision.to_dict()})
                 return 2
-            client = for_provider(domain["dns_provider"], None, None)
-            result = client.delete_record(domain["name"], dict(row))
             conn.execute("DELETE FROM dns_records WHERE id = ?", (args.record_id,))
             conn.commit()
-            out({"deleted": args.record_id, "provider": result})
+            out({"deleted": args.record_id, "served_by": "postage"})
             return 0
 
     # -------------------------------------------------------------- inbox

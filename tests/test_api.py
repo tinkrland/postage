@@ -368,3 +368,57 @@ def test_forward_out_recipe_states_what_it_cannot_do(client):
     assert plan["mode"] == "forward_only"
     assert any("no true inboxes" in limit for limit in plan["limits"])
     assert any("spf alignment" in caveat for caveat in plan["caveats"])
+
+
+def test_webhooks_and_threads_over_http(client):
+    """the two surfaces an agent actually lives on: pushed events and conversations."""
+    domain_id = _domain(client, "satchelpost.dev")
+    client.post(f"/v1/domain-api/domains/{domain_id}/provisioning/selfhosted",
+                json={}, headers=h(client.domain_key))
+    inbox = _inbox(client, "satchelpost.dev")
+
+    # a webhook the agent registers, then a message that must reach it
+    created = client.post("/v1/mail-api/webhooks",
+                          json={"url": "http://127.0.0.1:9/hook", "label": "agent"},
+                          headers=h(client.mail_key))
+    assert created.status_code == 201, created.text
+    assert created.json()["webhook"]["secret"].startswith("whsec_")
+
+    listed = client.get("/v1/mail-api/webhooks", headers=h(client.mail_key)).json()["webhooks"]
+    assert listed[0]["secret"].endswith("…")
+
+    # plaintext http off loopback is refused at the api too, not just in the library
+    refused = client.post("/v1/mail-api/webhooks",
+                          json={"url": "http://collector.example.com/hook"},
+                          headers=h(client.mail_key))
+    assert refused.status_code == 400
+
+    raw = ("From: dana@example.com\r\nTo: ava@agents.satchelpost.dev\r\n"
+           "Subject: over http\r\nMessage-ID: <http-root@example.com>\r\n\r\nhello\r\n")
+    inbound = client.post("/v1/mail-api/ingest/test",
+                          json={"raw": raw, "recipients": ["ava@agents.satchelpost.dev"]},
+                          headers=h(client.mail_key))
+    assert inbound.status_code == 202, inbound.text
+
+    thread_id = inbound.json()["results"][0]["thread_id"]
+    threads = client.get("/v1/mail-api/threads", headers=h(client.mail_key)).json()["threads"]
+    assert [t["id"] for t in threads] == [thread_id]
+
+    view = client.get(f"/v1/mail-api/threads/{thread_id}", headers=h(client.mail_key)).json()
+    assert view["messages"][0]["subject"] == "over http"
+
+    # a reply the agent sends joins the same conversation
+    sent = client.post("/v1/mail-api/messages",
+                json={"from": "ava@agents.satchelpost.dev", "to": ["dana@example.com"],
+                      "subject": "Re: over http", "text": "got it",
+                      "in_reply_to": "<http-root@example.com>",
+                      "references": ["<http-root@example.com>"], "requires_review": True},
+                headers=h(client.mail_key))
+    assert sent.status_code == 201, sent.text
+    view = client.get(f"/v1/mail-api/threads/{thread_id}", headers=h(client.mail_key)).json()
+    assert [m["direction"] for m in view["messages"]] == ["inbound", "outbound"]
+
+    deliveries = client.get(
+        f"/v1/mail-api/webhooks/{created.json()['webhook']['id']}/deliveries",
+        headers=h(client.mail_key)).json()["deliveries"]
+    assert deliveries and deliveries[0]["event"] == "message.received"

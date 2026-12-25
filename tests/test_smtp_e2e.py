@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-from src import addresses as addr, delivery, dnsauth, domains as dom, recipes, smtpd_in
+from src import addresses as addr, delivery, dnsauth, domains as dom, recipes, smtpd_in, tls
 from src.config import ensure_tenant
 from src.db import connect
 
@@ -72,8 +72,27 @@ class FakeMX:
                 await send("250 ok")
 
 
+def submission_client(stack):
+    """an agent's connection: ehlo, upgrade, ehlo again, then credentials.
+
+    the order is the point. a client that skips starttls cannot authenticate at all,
+    which is exactly what `test_cleartext_auth_is_refused` asserts.
+    """
+    client = smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10)
+    client.ehlo("agent.local")
+    client.starttls(context=tls.client_context())
+    client.ehlo("agent.local")
+    return client
+
+
 @pytest.fixture()
-def stack(monkeypatch):
+def stack(monkeypatch, tmp_path):
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    tls.generate("mx.postage.email", cert_path=cert, key_path=key, force=True)
+    monkeypatch.setenv("POSTAGE_TLS_CERT", str(cert))
+    monkeypatch.setenv("POSTAGE_TLS_KEY", str(key))
+
     conn = connect(":memory:")
     boot = ensure_tenant(conn)
     tenant_id = boot["tenant_id"]
@@ -96,7 +115,8 @@ def stack(monkeypatch):
 
     async def boot_servers():
         servers.append(await smtpd_in.serve(conn, tenant_id, mode="inbound", port=0))
-        servers.append(await smtpd_in.serve(conn, tenant_id, mode="submission", port=0))
+        servers.append(await smtpd_in.serve(conn, tenant_id, mode="submission", port=0,
+                                            tls_ctx=tls.server_context()))
         await mx.start()
         ports["inbound"] = servers[0].sockets[0].getsockname()[1]
         ports["submission"] = servers[1].sockets[0].getsockname()[1]
@@ -165,7 +185,7 @@ def test_agent_sends_signed_mail_through_submission(stack):
     mx = stack["mx"]
     conn = stack["conn"]
 
-    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+    with submission_client(stack) as client:
         client.ehlo("agent.local")
         client.login(stack["credential"]["username"], stack["credential"]["password"])
         client.sendmail(
@@ -195,14 +215,14 @@ def test_agent_sends_signed_mail_through_submission(stack):
 
 
 def test_submission_refuses_an_unauthenticated_sender(stack):
-    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+    with submission_client(stack) as client:
         client.ehlo("agent.local")
         code, response = client.mail("ava@agents.satchelpost.dev")
         assert code == 530
 
 
 def test_submission_refuses_a_bad_password(stack):
-    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+    with submission_client(stack) as client:
         client.ehlo("agent.local")
         with pytest.raises(smtplib.SMTPAuthenticationError):
             client.login(stack["credential"]["username"], "psg_wrong")
@@ -213,7 +233,7 @@ def test_an_alias_cannot_authenticate_or_send(stack):
     with pytest.raises(addr.AddressError):
         addr.issue_password(conn, stack["tenant_id"], stack["alias"].id)
 
-    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+    with submission_client(stack) as client:
         client.ehlo("agent.local")
         client.login(stack["credential"]["username"], stack["credential"]["password"])
         code, response = client.mail(stack["alias"].address)
@@ -226,7 +246,7 @@ def test_revoking_the_password_stops_authentication(stack):
     fresh = addr.issue_password(conn, stack["tenant_id"], stack["inbox"].id, label="temp")
     addr.revoke_password(conn, stack["tenant_id"], fresh["id"])
 
-    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+    with submission_client(stack) as client:
         client.ehlo("agent.local")
         with pytest.raises(smtplib.SMTPAuthenticationError):
             client.login(fresh["username"], fresh["password"])
@@ -236,7 +256,7 @@ def test_local_delivery_never_touches_the_network(stack):
     conn = stack["conn"]
     other = addr.create_inbox(conn, stack["tenant_id"], domain="satchelpost.dev",
                               local_part="ops", agent_ref="satchel:ops-01")
-    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+    with submission_client(stack) as client:
         client.ehlo("agent.local")
         client.login(stack["credential"]["username"], stack["credential"]["password"])
         client.sendmail(stack["inbox"].address, [other.address],
@@ -249,3 +269,28 @@ def test_local_delivery_never_touches_the_network(stack):
         "SELECT * FROM messages WHERE direction = 'inbound' AND subject = 'internal'").fetchone()
     assert row is not None
     assert row["via"] == "local"
+
+
+# ------------------------------------------------------------------ tls on submission
+
+
+def test_cleartext_auth_is_refused(stack):
+    """no starttls, no credentials: 538, and the password never crosses the wire."""
+    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+        client.ehlo("agent.local")
+        assert not client.has_extn("auth"), "auth must not be advertised before tls"
+        code, text = client.docmd("AUTH", "PLAIN " + __import__("base64").b64encode(
+            b"\0user\0pass").decode())
+        assert code == 538, (code, text)
+        assert b"starttls" in text.lower()
+
+
+def test_starttls_is_advertised_and_upgrades(stack):
+    with smtplib.SMTP("127.0.0.1", stack["submission"], timeout=10) as client:
+        client.ehlo("agent.local")
+        assert client.has_extn("starttls")
+        client.starttls(context=tls.client_context())
+        client.ehlo("agent.local")
+        assert client.has_extn("auth")
+        client.login(stack["credential"]["username"], stack["credential"]["password"])
+        assert client.noop()[0] == 250

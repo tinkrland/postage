@@ -76,6 +76,24 @@ def build(*, sender: str, to: list[str], cc: list[str] | None = None, subject: s
     return "\r\n".join(lines), mid
 
 
+def _clean_id(value: str | None) -> str | None:
+    """message ids come wrapped in angle brackets, and some clients send several."""
+    if not value:
+        return None
+    text = value.strip()
+    if "<" in text and ">" in text:
+        text = text[text.index("<"):text.index(">") + 1]
+    return text or None
+
+
+def _id_list(value: str | None) -> list[str]:
+    """References is a whitespace-separated chain of ids, oldest first."""
+    if not value:
+        return []
+    ids = re.findall(r"<[^>]+>", value)
+    return ids or [x for x in value.split() if "@" in x]
+
+
 def parse(raw: str) -> dict:
     head, _, body = (raw or "").partition("\n\n")
     if not _:
@@ -109,8 +127,9 @@ def parse(raw: str) -> dict:
         "to": split(headers.get("to")),
         "cc": split(headers.get("cc")),
         "subject": decode(headers.get("subject")),
-        "message_id": headers.get("message-id"),
-        "in_reply_to": headers.get("in-reply-to"),
+        "message_id": _clean_id(headers.get("message-id")),
+        "in_reply_to": _clean_id(headers.get("in-reply-to")),
+        "refs": _id_list(headers.get("references")),
         "text": body,
         "html": "",
     }

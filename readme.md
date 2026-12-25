@@ -6,12 +6,16 @@ generated, and it delivers straight to the recipient's mx. no per-inbox vendor, 
 in the middle, no account limit except the size of the disk.
 
 ```
-smtp :25  ─┐
-submission :587 ─┤
-dns :53 ────┼──►  postage  ──►  sqlite store (messages, addresses, queue, zones)
-api :4319 ──┘         │
-                      └──►  outbound: resolve mx → port 25 → signed message
+smtp :25  ─┐                    ┌── inbound ──► thread ──► webhook (signed) ──► agent
+submission :587 ─┤  postage  ──► sqlite store (messages, threads, addresses,
+dns :53 ────┼──►   │                          queue, zones, webhooks)
+api :4319 ──┘      └── outbound ──► resolve mx ──► port 25 ──► dkim-signed message
 ```
+
+three things an agent needs from mail, and they are three different mechanisms:
+**a conversation** (a thread is what it reads, not a message), **a push** (a signed
+webhook, because polling is a tax), and **a credential** (smtp with starttls, or a key
+for the api).
 
 ## the six things, kept apart
 
@@ -72,6 +76,10 @@ the agent then talks standard smtp:
 host smtp.postage.email  port 587  starttls  user ava@agents.satchelpost.dev
 ```
 
+starttls is not optional. before the upgrade the server does not even advertise AUTH, and
+an AUTH attempt gets `538 5.7.11 starttls is required`. a password typed into a plaintext
+submission port is a password sent in the clear, so the server refuses instead of warning.
+
 no sdk is required to send mail, which is the point of owning the server. the json api
 exists for everything smtp cannot express: creating addresses, scoping dns, approving a
 scheduled message.
@@ -86,9 +94,32 @@ three keys, three jobs. a key for one surface cannot touch another.
   of it: allowed types, allowed names, apex on or off, ttl bounds, record cap. provisioning
   records (mx, spf, dkim, dmarc) are never deletable through a scoped key.
 * `/v1/mail-api` — inboxes, aliases, relays, masked, temps, catch-alls, forward rules,
-  signatures, sending with a review gate, threads, smtp passwords, and `POST
+  signatures, sending with a review gate, threads, smtp passwords, webhooks, and `POST
   /v1/mail-api/route` which explains in a trace why a given address would or would not
   receive mail.
+
+## hearing about mail
+
+polling is a tax on every agent. register a url instead and postage posts to it:
+
+```bash
+postage webhook add --url https://satchelize.app/hooks/postage --label satchel
+#   whsec_…   shown once
+postage webhook test --endpoint-id whk_…    # prove the receiver verifies
+postage queue drain                          # the one cron line: mail, then webhooks
+```
+
+the body is frozen at enqueue time, so a retry tomorrow sends what happened today, and
+`X-Postage-Signature: sha256=<hmac>` is computed over the exact bytes posted. retries back
+off 2, 4, 8, 16, 32 minutes and stop after six attempts. plaintext http is refused off
+loopback: a webhook carrying someone's mail is not the place for it.
+
+## conversations, not messages
+
+a reply joins the thread its `In-Reply-To` names, or failing that the last id in its
+`References` chain, which is the case a single-hop lookup gets wrong. an agent's own
+answers land in the same thread, so `GET /v1/mail-api/threads/{id}` reads like a
+conversation instead of a pile.
 
 ## what it costs
 
@@ -104,7 +135,9 @@ nothing per address. a $5 vps holds thousands of inboxes. what you pay instead:
 ## what is not here yet
 
 imap and jmap (agents use the api and smtp; a human who wants a mail client needs one of
-those), spam filtering beyond the trust score, multi-node delivery, and a ui. the tests
+those), spam filtering beyond the trust score, multi-node delivery, and a ui. the starttls
+certificate is loaded from disk, not obtained: there is no acme client here, so a public
+submission port wants a real certificate pointed at by `POSTAGE_TLS_CERT`. the tests
 cover the mail path end to end over real sockets, including dkim verification on the far
 side of the wire.
 

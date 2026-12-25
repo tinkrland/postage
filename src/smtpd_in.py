@@ -10,21 +10,25 @@ two listeners, one process, because they are two different jobs:
       we actually host for this tenant and one that is allowed to send, which is what
       stops an agent from forging a sibling's identity.
 
-no TLS on 25 (opportunistic TLS is a config flag, see journal/06); submission requires
-STARTTLS in production and we do not pretend otherwise in the docs.
+STARTTLS on both listeners when a certificate exists. on 25 it is opportunistic, which is
+what every large sender does. on 587 it is mandatory before AUTH: a password typed into an
+unencrypted submission port is a password sent in the clear, so the answer there is 538,
+not a warning in the docs.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import sqlite3
 
-from . import dnsauth, routing, sending
+from . import dnsauth, routing, sending, tls
 from .addresses import check_password, find as find_address
 from .db import now
 
 MAX_SIZE = 25 * 1024 * 1024
 HOSTNAME = dnsauth.MAIL_HOST
+ALLOW_CLEARTEXT_AUTH = os.environ.get("POSTAGE_ALLOW_CLEARTEXT_AUTH") == "1"
 
 
 class SMTPError(Exception):
@@ -37,7 +41,7 @@ class SMTPError(Exception):
 class Session:
     def __init__(self, conn: sqlite3.Connection, tenant_id: str, mode: str,
                  reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                 *, check_auth_dns: bool = False):
+                 *, check_auth_dns: bool = False, tls_ctx=None):
         self.conn = conn
         self.tenant_id = tenant_id
         self.mode = mode                  # inbound | submission
@@ -48,6 +52,8 @@ class Session:
         self.rcpts: list[str] = []
         self.authed: dict | None = None
         self.check_auth_dns = check_auth_dns
+        self.tls_ctx = tls_ctx
+        self.secured = False
 
     # ------------------------------------------------------------------ io
     async def send(self, line: str) -> None:
@@ -73,6 +79,8 @@ class Session:
             try:
                 if verb in ("EHLO", "HELO"):
                     await self.on_helo(verb, rest)
+                elif verb == "STARTTLS":
+                    await self.on_starttls()
                 elif verb == "AUTH":
                     await self.on_auth(rest)
                 elif verb == "MAIL":
@@ -105,15 +113,34 @@ class Session:
             await self.send(f"250 {HOSTNAME}")
             return
         lines = [f"250-{HOSTNAME}", "250-PIPELINING", f"250-SIZE {MAX_SIZE}", "250-8BITMIME"]
-        if self.mode == "submission":
+        if self.tls_ctx is not None and not self.secured:
+            lines.append("250-STARTTLS")
+        if self.mode == "submission" and (self.secured or ALLOW_CLEARTEXT_AUTH):
             lines.append("250-AUTH PLAIN LOGIN")
         lines.append("250 SMTPUTF8")
         for line in lines:
             await self.send(line)
 
+    async def on_starttls(self) -> None:
+        if self.tls_ctx is None:
+            raise SMTPError(502, "5.5.1 tls not configured on this server")
+        if self.secured:
+            raise SMTPError(503, "5.5.1 already encrypted")
+        await self.send("220 2.0.0 ready to start tls")
+        try:
+            await self.writer.start_tls(self.tls_ctx)
+        except Exception:
+            raise ConnectionResetError("tls handshake failed")
+        # rfc 3207: the session is new after the upgrade, so identity is forgotten
+        self.secured = True
+        self.helo = None
+        self.authed = None
+
     async def on_auth(self, rest: str) -> None:
         if self.mode != "submission":
             raise SMTPError(503, "5.5.1 auth not offered here")
+        if not self.secured and not ALLOW_CLEARTEXT_AUTH:
+            raise SMTPError(538, "5.7.11 starttls is required before authenticating")
         parts = rest.split()
         if not parts:
             raise SMTPError(501, "5.5.4 auth needs a mechanism")
@@ -232,12 +259,14 @@ def _address_from(value: str) -> str | None:
 
 async def serve(conn: sqlite3.Connection, tenant_id: str, *, mode: str = "inbound",
                 host: str = "127.0.0.1", port: int | None = None,
-                check_auth_dns: bool = False) -> asyncio.AbstractServer:
+                check_auth_dns: bool = False, tls_ctx=None) -> asyncio.AbstractServer:
     port = port if port is not None else (25 if mode == "inbound" else 587)
+    if tls_ctx is None and tls.available():
+        tls_ctx = tls.server_context()
 
     async def handle(reader, writer):
         session = Session(conn, tenant_id, mode, reader, writer,
-                          check_auth_dns=check_auth_dns)
+                          check_auth_dns=check_auth_dns, tls_ctx=tls_ctx)
         try:
             await session.run()
         finally:

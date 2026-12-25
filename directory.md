@@ -20,7 +20,8 @@ the work. when behaviour changes, both move in the same commit.
     db.py                    sqlite schema, explicit about the address kinds
     addresses.py             the taxonomy and its invariants + smtp credentials
     routing.py               resolution order, with a trace you can read
-    smtpd_in.py              the smtp server: inbound :25 and submission :587
+    smtpd_in.py              the smtp server: inbound :25 and submission :587, starttls
+    tls.py                   the certificate, and why auth waits for the upgrade
     delivery.py              outbound: mx lookup, direct-to-mx, queue, retries, bounces
     dkimauth.py              key generation, relaxed/relaxed signing, verification
     dnsauth.py               authoritative dns: zone generation, serving, scoped writes
@@ -31,13 +32,16 @@ the work. when behaviour changes, both move in the same commit.
     providers.py             registrar facts. no email vendors any more
     sending.py               build, sign, store, queue; ingest for inbound
     mime.py                  build/parse, and the text/html helpers everyone shares
+    webhooks.py              signed push of inbound mail, with retries and a dead letter
     trust.py                 injection scoring and otp extraction
   tests/
     test_taxonomy.py         each kind's invariants
     test_routing.py          precedence, including subdomain catch-alls
     test_dns_policy.py       the scope engine
     test_api.py              the three surfaces over http
-    test_smtp_e2e.py         real sockets: inbound, submission, signed delivery, auth
+    test_smtp_e2e.py         real sockets: inbound, submission, starttls, signed delivery
+    test_threading.py        in-reply-to, references chains, and an agent's own replies
+    test_webhooks.py         real http receiver: signature, retries, dead letters
   journal/
     01-address-taxonomy.md   why five kinds and not one with flags
     02-domains-and-dns-scope.md  the zone is ours, so the scope is enforceable
@@ -45,4 +49,5 @@ the work. when behaviour changes, both move in the same commit.
     04-competitive-landscape.md  the field as of december 2026
     05-satchel-integration.md    how /contact/email maps onto these endpoints
     06-running-a-mail-server.md  what owning this actually costs
+    07-conversations-and-push.md why a thread is the unit, and why webhooks beat polling
   prototype-node/            the first spike, reference only, not imported

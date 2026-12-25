@@ -11,7 +11,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 
-from . import delivery, dnsauth, mime, routing, trust
+from . import delivery, dnsauth, mime, routing, trust, webhooks
 from .addresses import AddressError, get as get_address
 from .db import audit, new_id, now, row_to_dict
 
@@ -64,6 +64,45 @@ def add_signature(conn: sqlite3.Connection, tenant_id: str, *, name: str, html: 
 # --------------------------------------------------------------------------- outbound
 
 
+def _ancestry(in_reply_to: str | None, refs: list[str] | None) -> list[str]:
+    """who this message answers, nearest first.
+
+    In-Reply-To names the direct parent; References carries the whole chain, oldest
+    first. Walking it backwards means a reply to a reply still lands in the thread it
+    belongs to, which is the case a single-hop lookup gets wrong.
+    """
+    candidates = []
+    if in_reply_to:
+        candidates.append(in_reply_to)
+    for ref in reversed(refs or []):
+        if ref not in candidates:
+            candidates.append(ref)
+    return candidates
+
+
+def resolve_thread(conn: sqlite3.Connection, tenant_id: str, *, in_reply_to: str | None = None,
+                   refs: list[str] | None = None, address_id: str | None = None,
+                   counterparty: str | None = None, subject: str = "") -> str:
+    """the thread this message belongs to, joining an existing one when we can prove it."""
+    for candidate in _ancestry(in_reply_to, refs):
+        row = conn.execute(
+            "SELECT thread_id FROM messages WHERE tenant_id = ? AND message_id = ?"
+            " AND thread_id IS NOT NULL", (tenant_id, candidate)).fetchone()
+        if row and row["thread_id"]:
+            return row["thread_id"]
+    thread_id = new_id("thr")
+    conn.execute(
+        "INSERT INTO threads (id, tenant_id, address_id, counterparty, subject,"
+        " last_message_at, message_count, created_at) VALUES (?,?,?,?,?,?,0,?)",
+        (thread_id, tenant_id, address_id, counterparty, subject, now(), now()))
+    return thread_id
+
+
+def bump_thread(conn: sqlite3.Connection, thread_id: str) -> None:
+    conn.execute("UPDATE threads SET last_message_at = ?, message_count = message_count + 1"
+                 " WHERE id = ?", (now(), thread_id))
+
+
 def _domain_for(conn: sqlite3.Connection, address: str) -> dict | None:
     from .domains import zone_for
     return zone_for(conn, address)
@@ -84,7 +123,8 @@ def send(conn: sqlite3.Connection, tenant_id: str, *, sender: str, to: list[str]
          subject: str, text: str, html: str | None = None,
          signature_id: str | None = None, at: str | None = None,
          requires_review: bool = False, idempotency_key: str | None = None,
-         cc: list[str] | None = None, in_reply_to: str | None = None) -> dict:
+         cc: list[str] | None = None, in_reply_to: str | None = None,
+         references: list[str] | None = None) -> dict:
     address = get_address(conn, tenant_id, sender)
     if not address:
         raise SendError(f"{sender} is not an address we host")
@@ -101,12 +141,14 @@ def send(conn: sqlite3.Connection, tenant_id: str, *, sender: str, to: list[str]
 
     raw_text, message_id = mime.build(
         sender=address.address, to=to, subject=subject, text=body_text,
-        html=body_html or "", cc=cc or [], in_reply_to=in_reply_to)
+        html=body_html or "", cc=cc or [], in_reply_to=in_reply_to,
+        references=references)
     raw = raw_text.encode("utf-8", "surrogateescape")
     return _commit_outbound(conn, tenant_id, address, to + (cc or []), raw,
                             subject=subject, text=body_text, html=body_html,
                             at=at, requires_review=requires_review,
-                            idempotency_key=idempotency_key, in_reply_to=in_reply_to)
+                            idempotency_key=idempotency_key, in_reply_to=in_reply_to,
+                            references=references)
 
 
 def send_raw(conn: sqlite3.Connection, tenant_id: str, *, sender: str,
@@ -122,6 +164,7 @@ def send_raw(conn: sqlite3.Connection, tenant_id: str, *, sender: str,
         text=body.decode("utf-8", "surrogateescape"),
         html=None, at=None, requires_review=False, idempotency_key=None,
         in_reply_to=mime.header_value(headers, "In-Reply-To"),
+        references=mime.parse(raw.decode("utf-8", "surrogateescape")).get("refs") or [],
         flush_now=False,
     )
 
@@ -129,7 +172,8 @@ def send_raw(conn: sqlite3.Connection, tenant_id: str, *, sender: str,
 def _commit_outbound(conn: sqlite3.Connection, tenant_id: str, address, recipients: list[str],
                      raw: bytes, *, subject: str, text: str, html: str | None,
                      at: str | None, requires_review: bool, idempotency_key: str | None,
-                     in_reply_to: str | None, flush_now: bool = True) -> dict:
+                     in_reply_to: str | None, references: list[str] | None = None,
+                     flush_now: bool = True) -> dict:
     if not recipients:
         raise SendError("no recipients")
 
@@ -154,19 +198,23 @@ def _commit_outbound(conn: sqlite3.Connection, tenant_id: str, address, recipien
 
     signed_headers, _ = mime.split(signed)
     message_id = mime.header_value(signed_headers, "Message-ID")
+    refs = references or mime.parse(signed.decode("utf-8", "surrogateescape")).get("refs") or []
+    thread_id = resolve_thread(conn, tenant_id, in_reply_to=in_reply_to, refs=refs,
+                               address_id=address.id, counterparty=recipients[0], subject=subject)
 
     mid = new_id("msg")
     conn.execute(
         "INSERT INTO messages (id, tenant_id, thread_id, address_id, direction, from_addr,"
-        " to_addrs, cc_addrs, subject, text, html, message_id, in_reply_to, status,"
+        " to_addrs, cc_addrs, subject, text, html, message_id, in_reply_to, refs, status,"
         " extracted, attachments, via, raw, created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (mid, tenant_id, None, address.id, "outbound", address.address,
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (mid, tenant_id, thread_id, address.id, "outbound", address.address,
          json.dumps(recipients), "[]", subject, text, html,
-         message_id, in_reply_to, status,
+         message_id, in_reply_to, json.dumps(refs), status,
          json.dumps({"signed": bool(domain)}), "[]", "smtp" if domain else "none",
          signed.decode("utf-8", "surrogateescape"), now()),
     )
+    bump_thread(conn, thread_id)
     job_id = new_id("job")
     conn.execute(
         "INSERT INTO send_jobs (id, tenant_id, address_id, message_id, transport, status,"
@@ -279,35 +327,33 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
         if storage_id and "@" in str(storage_id):
             storage_id = None
 
-        thread_id = None
-        if parsed.get("in_reply_to"):
-            row = conn.execute(
-                "SELECT thread_id FROM messages WHERE tenant_id = ? AND message_id = ?",
-                (tenant_id, parsed["in_reply_to"])).fetchone()
-            thread_id = row["thread_id"] if row else None
-        if not thread_id:
-            thread_id = new_id("thr")
-            conn.execute(
-                "INSERT INTO threads (id, tenant_id, address_id, counterparty, subject,"
-                " last_message_at, message_count, created_at) VALUES (?,?,?,?,?,?,0,?)",
-                (thread_id, tenant_id, storage_id, parsed["from"], parsed["subject"], now(), now()))
+        thread_id = resolve_thread(
+            conn, tenant_id, in_reply_to=parsed.get("in_reply_to"),
+            refs=parsed.get("refs") or [], address_id=storage_id,
+            counterparty=parsed["from"], subject=parsed["subject"])
 
         mid = new_id("msg")
         conn.execute(
             "INSERT INTO messages (id, tenant_id, thread_id, address_id, direction, from_addr,"
-            " to_addrs, cc_addrs, subject, text, html, message_id, in_reply_to, status,"
+            " to_addrs, cc_addrs, subject, text, html, message_id, in_reply_to, refs, status,"
             " trust_score, trust_verdict, extracted, attachments, via, raw, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (mid, tenant_id, thread_id, storage_id, "inbound", parsed["from"],
              json.dumps(recipients), json.dumps(parsed["cc"]), parsed["subject"],
              parsed["text"], parsed["html"], parsed["message_id"], parsed["in_reply_to"],
+             json.dumps(parsed.get("refs") or []),
              "quarantined" if scored["verdict"] == "hostile" else "received",
              scored["score"], scored["verdict"], json.dumps(extracted),
              json.dumps(payload.get("attachments", [])), provider,
              parsed.get("raw"), now()))
-        conn.execute("UPDATE threads SET last_message_at = ?, message_count = message_count + 1"
-                     " WHERE id = ?", (now(), thread_id))
+        bump_thread(conn, thread_id)
         conn.commit()
+        webhooks.enqueue(conn, tenant_id, "message.received", {
+            "message_id": mid, "thread_id": thread_id, "address_id": storage_id,
+            "from": parsed["from"], "to": recipients, "subject": parsed["subject"],
+            "text": parsed["text"], "received_at": now(),
+            "trust": scored, "extracted": extracted,
+        }, message_id=mid)
 
         results.append({
             **route.to_dict(), "stored": True, "message_id": mid, "thread_id": thread_id,
@@ -332,6 +378,18 @@ def messages(conn: sqlite3.Connection, tenant_id: str, *, address_id: str | None
         sql += " AND direction = ?"
         params.append(direction)
     sql += " ORDER BY created_at DESC LIMIT ?"
+    params.append(limit)
+    return [row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def threads(conn: sqlite3.Connection, tenant_id: str, *, address_id: str | None = None,
+            limit: int = 50) -> list[dict]:
+    sql = "SELECT * FROM threads WHERE tenant_id = ?"
+    params: list = [tenant_id]
+    if address_id:
+        sql += " AND address_id = ?"
+        params.append(address_id)
+    sql += " ORDER BY last_message_at DESC LIMIT ?"
     params.append(limit)
     return [row_to_dict(r) for r in conn.execute(sql, params).fetchall()]
 
