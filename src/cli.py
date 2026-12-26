@@ -908,7 +908,7 @@ def _serve(conn, tenant_id, args) -> int:
     threading.Thread(target=run_loop, daemon=True).start()
     _time.sleep(0.4)
     print(f"postage: smtp :{args.smtp_port}  submission :{args.submission_port}  "
-          f"dns :{args.dns_port}  api :{args.port}", file=sys.stderr)
+          f"imap :{args.imap_port}  dns :{args.dns_port}  api :{args.port}", file=sys.stderr)
     uvicorn.run(create_app(conn, tenant_id), host=args.host, port=args.port, log_level="warning")
     return 0
 

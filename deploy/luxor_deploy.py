@@ -287,9 +287,10 @@ appended = imap_client.append("Drafts", "(\\Draft)", None,
 typ, drafts = imap_client.select("Drafts")
 imap_client.logout()
 check("imap_lists_the_mailboxes", "INBOX" in mailboxes and "Drafts" in mailboxes, mailboxes)
-check("imap_fetches_a_header", b"Subject:" in blob, blob[:60])
+check("imap_fetches_a_header", b"Subject:" in blob, blob[:60].decode("utf-8", "replace"))
 check("imap_flag_write_reaches_the_store", uids[0] not in still_unseen, still_unseen)
-check("imap_append_lands_in_drafts", appended[0] == "OK" and int(drafts[0]) >= 1, drafts)
+check("imap_append_lands_in_drafts", appended[0] == "OK" and int(drafts[0]) >= 1,
+      [d.decode() if isinstance(d, bytes) else str(d) for d in drafts])
 
 health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
 check("api_health", health.get("ok") is True, health)
