@@ -49,7 +49,7 @@ import dns.message, dns.query, dns.rcode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = os.path.expanduser("~")
-SMTP_PORT, DNS_PORT, API_PORT, SUB_PORT = (int(x) for x in sys.argv[1:5])
+SMTP_PORT, DNS_PORT, API_PORT, SUB_PORT, IMAP_PORT = (int(x) for x in sys.argv[1:6])
 DB = os.path.join(HOME, ".postage", "postage.db")
 ROOT = os.path.join(HOME, "postage")
 cred = json.load(open(os.path.join(HOME, "cred.json")))
@@ -265,6 +265,32 @@ check("mta_sts_and_tls_rpt_published",
 check("dmarc_policy_is_readable", str(policy.get("dmarc", "")).startswith("v=DMARC1"),
       policy.get("dmarc"))
 
+import imaplib, ssl as _ssl
+ictx = _ssl.create_default_context()
+ictx.check_hostname = False
+ictx.verify_mode = _ssl.CERT_NONE
+imap_client = imaplib.IMAP4("127.0.0.1", IMAP_PORT)
+imap_client.starttls(ssl_context=ictx)
+imap_client.login(cred["username"], cred["password"])
+typ, boxes = imap_client.list()
+mailboxes = " ".join(b.decode() if isinstance(b, bytes) else str(b) for b in boxes)
+typ, exists = imap_client.select("INBOX")
+typ, hits = imap_client.uid("SEARCH", None, "ALL")
+uids = (hits[0] or b"").decode().split()
+imap_client.uid("STORE", uids[0], "+FLAGS", "(\\Seen)")
+typ, again = imap_client.uid("SEARCH", None, "UNSEEN")
+still_unseen = (again[0] or b"").decode().split()
+typ, body = imap_client.fetch("1", "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+blob = b" ".join(x[1] for x in body if isinstance(x, tuple))
+appended = imap_client.append("Drafts", "(\\Draft)", None,
+                              b"From: x\r\nTo: y@example.com\r\nSubject: from imap\r\n\r\nhi\r\n")
+typ, drafts = imap_client.select("Drafts")
+imap_client.logout()
+check("imap_lists_the_mailboxes", "INBOX" in mailboxes and "Drafts" in mailboxes, mailboxes)
+check("imap_fetches_a_header", b"Subject:" in blob, blob[:60])
+check("imap_flag_write_reaches_the_store", uids[0] not in still_unseen, still_unseen)
+check("imap_append_lands_in_drafts", appended[0] == "OK" and int(drafts[0]) >= 1, drafts)
+
 health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
 check("api_health", health.get("ok") is True, health)
 
@@ -318,6 +344,7 @@ def main() -> int:
     smtp_port = 25 if args.low_ports else 2525
     dns_port = 53 if args.low_ports else 5353
     submission_port = 587 if args.low_ports else 2587
+    imap_port = 143 if args.low_ports else 1143
     api_port = 4319
 
     run(sandbox, "install python deps",
@@ -366,15 +393,16 @@ export POSTAGE_DB=$HOME/.postage/postage.db
 export POSTAGE_MAIL_HOST=mx.postage.email
 export POSTAGE_PUBLIC_IP=$(curl -s -m 5 ifconfig.me || echo 203.0.113.10)
 sudo -E nohup python3 -m src.cli serve --host 0.0.0.0 --port {api_port} \
-  --smtp-port {smtp_port} --submission-port {submission_port} --dns-port {dns_port} \
+  --smtp-port {smtp_port} --submission-port {submission_port} --imap-port {imap_port} \
+  --dns-port {dns_port} \
   > $HOME/postage.log 2>&1 &
 sleep 8
 cat $HOME/postage.log
-ss -lntup 2>/dev/null | grep -E ':{smtp_port}|:{submission_port}|:{dns_port}|:{api_port}' || true
+ss -lntup 2>/dev/null | grep -E ':{smtp_port}|:{submission_port}|:{imap_port}|:{dns_port}|:{api_port}' || true
 """, privileged=args.low_ports)
 
     run(sandbox, "verify: dns, inbound smtp, submission, api",
-        f"cd $HOME && python3 - <<'PY' {smtp_port} {dns_port} {api_port} {submission_port}\n{VERIFY}\nPY",
+        f"cd $HOME && python3 - <<'PY' {smtp_port} {dns_port} {api_port} {submission_port} {imap_port}\n{VERIFY}\nPY",
         privileged=True)
 
     print("\n--- server log (tail) ---")

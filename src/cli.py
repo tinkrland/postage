@@ -12,7 +12,7 @@ import os
 import sys
 
 from . import addresses as addr
-from . import delivery, dnsauth
+from . import delivery, dnsauth, imap
 from . import domains as dom
 from . import attachments, drafts, events, recipes, routing, sending, tls, webhooks
 from .config import SURFACES, ensure_tenant, mint_key
@@ -53,14 +53,20 @@ def build_parser() -> argparse.ArgumentParser:
     km.add_argument("surface", choices=list(SURFACES))
     km.add_argument("--label")
 
-    serve = sub.add_parser("serve", help="run the whole thing: api, smtp, dns")
+    serve = sub.add_parser("serve", help="run the whole thing: api, smtp, imap, dns")
     serve.add_argument("--port", type=int, default=4319, help="http api port")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--smtp-port", type=int, default=25)
     serve.add_argument("--submission-port", type=int, default=587)
+    serve.add_argument("--imap-port", type=int, default=143)
     serve.add_argument("--dns-port", type=int, default=53)
     serve.add_argument("--no-smtp", action="store_true")
+    serve.add_argument("--no-imap", action="store_true")
     serve.add_argument("--no-dns", action="store_true")
+
+    imap_cmd = sub.add_parser("imap", help="the imap listener on its own")
+    imap_cmd.add_argument("--port", type=int, default=143)
+    imap_cmd.add_argument("--host", default="0.0.0.0")
 
     smtp = sub.add_parser("smtp", help="the mail server on its own")
     smtp.add_argument("mode", choices=["inbound", "submission"])
@@ -356,6 +362,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "dns-serve":
         return _dns(conn, args)
 
+    if args.cmd == "imap":
+        import asyncio as _asyncio
+
+        async def main():
+            server = await imap.serve(conn, tenant_id, host=args.host, port=args.port)
+            print(f"postage imap on {args.host}:{server.sockets[0].getsockname()[1]}",
+                  file=sys.stderr)
+            async with server:
+                await server.serve_forever()
+
+        _asyncio.run(main())
+        return 0
+
     if args.cmd == "queue":
         if args.queue_cmd == "flush":
             results = delivery.flush(conn, tenant_id)
@@ -497,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         owned = addr.list_addresses(conn, tenant_id)
         out({
             "smtp": {"inbound": 25, "submission": 587, "hostname": dnsauth.MAIL_HOST},
+            "imap": {"port": 143, "starttls": True, "login": "app password, not the api key"},
             "dns": {"authority": "postage", "nameservers": list(dnsauth.NS_NAMES),
                     "public_ip": dnsauth.PUBLIC_IP},
             "outbound": {"mode": "smarthost" if delivery.SMARTHOST else "direct",
@@ -874,6 +894,9 @@ def _serve(conn, tenant_id, args) -> int:
                 conn, tenant_id, mode="inbound", host=args.host, port=args.smtp_port)
             started["submission"] = await smtpd_in.serve(
                 conn, tenant_id, mode="submission", host=args.host, port=args.submission_port)
+        if not args.no_imap:
+            started["imap"] = await imap.serve(conn, tenant_id, host=args.host,
+                                               port=args.imap_port)
         if not args.no_dns:
             started["dns"] = await dnsauth.serve(conn, host=args.host, port=args.dns_port)
 

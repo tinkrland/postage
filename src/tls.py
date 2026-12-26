@@ -39,6 +39,11 @@ def available() -> bool:
     return cert.exists() and key.exists()
 
 
+def allow_cleartext_auth() -> bool:
+    """false by default. a password in the clear is a password on the wire."""
+    return os.environ.get("POSTAGE_ALLOW_CLEARTEXT_AUTH") == "1"
+
+
 def server_context() -> ssl.SSLContext | None:
     """None when there is no certificate, which makes the listener say so instead of lying."""
     if not available():

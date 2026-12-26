@@ -8,7 +8,8 @@ in the middle, no account limit except the size of the disk.
 ```
 smtp :25  ─┐                    ┌── inbound ──► thread ──► webhook (signed) ──► agent
 submission :587 ─┤  postage  ──► sqlite store (messages, threads, addresses,
-dns :53 ────┼──►   │                          queue, zones, webhooks)
+imap :143 ───────┼──►   │                          queue, zones, webhooks)
+dns :53 ────┼──►   │
 api :4319 ──┘      └── outbound ──► resolve mx ──► port 25 ──► dkim-signed message
 ```
 
@@ -132,6 +133,30 @@ postage metrics --inbox ava@agents.satchelpost.dev
 attachments are extracted on arrival and streamed on `GET /v1/mail-api/attachments/{id}`.
 the name the sender chose is a label, never a path. `features.md` is the line-by-line
 comparison with agentmail and openmail, including the seven things still missing.
+
+## the mailbox a person can open
+
+`postage serve` also answers imap on 143. it is an imap4rev1 subset, chosen by what a real
+client does rather than what the rfc allows:
+
+```
+$ openssl s_client -quiet -starttls imap -connect localhost:143   # or just point thunderbird at it
+a1 LOGIN ava@agents.satchelpost.dev <app-password>
+a2 LIST "" "*"          -> INBOX, Sent, Drafts, Archive, Quarantine, and every label
+a3 SELECT INBOX         -> EXISTS, UIDVALIDITY, UIDNEXT
+a4 UID SEARCH UNSEEN
+a5 UID FETCH 7 (ENVELOPE BODY.PEEK[])
+a6 UID STORE 7 +FLAGS (\Seen)
+a7 APPEND Drafts (\Draft) {n}
+```
+
+the mapping is the part worth knowing, because the store is not a maildir: a mailbox is a
+where clause, `\Seen` is `read_at`, `\Flagged` and `\Deleted` are labels, and a UID is
+the message rowid, so it is monotonic, stable and never reused. mail you mark seen in
+thunderbird is seen in the api, and a draft written in the api appears in Drafts.
+
+what it does not do: no server-side copy or move, no `CONDSTORE`, no `IDLE` (poll, or use
+the webhook), no subfolders. those are honest omissions, listed in `features.md`.
 
 ## conversations, not messages
 

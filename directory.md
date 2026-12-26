@@ -20,6 +20,7 @@ the work. when behaviour changes, both move in the same commit.
     db.py                    sqlite schema, explicit about the address kinds
     addresses.py             the taxonomy and its invariants + smtp credentials
     routing.py               resolution order, with a trace you can read
+    imap.py                  imap4rev1 subset: mailboxes as where clauses, flags as state
     smtpd_in.py              the smtp server: inbound :25 and submission :587, starttls
     tls.py                   the certificate, and why auth waits for the upgrade
     delivery.py              outbound: mx lookup, direct-to-mx, queue, retries, bounces

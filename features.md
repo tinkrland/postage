@@ -24,7 +24,7 @@ run ourselves, which we have and they do not, and which ones are genuinely still
 | display name | yes | unverified | yes (setting stored; used when we build the From header) |
 | deactivate an inbox, optionally scheduled | yes | unverified | yes — `status: paused / disabled`, scheduled not yet |
 | inbox-scoped API keys | yes | unverified | **no** — SMTP passwords are per-inbox, API keys are per-tenant |
-| IMAP / SMTP credentials for a human client | yes (12 endpoints) | unverified | SMTP yes (587 + STARTTLS), **IMAP no** |
+| IMAP / SMTP credentials for a human client | yes (12 endpoints) | unverified | yes: SMTP 587 + STARTTLS, IMAP 143 + STARTTLS (subset, see below) |
 
 ## reading mail
 
@@ -77,7 +77,9 @@ run ourselves, which we have and they do not, and which ones are genuinely still
 
 in order of how much it would cost to add:
 
-1. **IMAP or JMAP.** the biggest gap. an agent is fine with this API; a human who wants a
+1. **JMAP.** IMAP is now implemented (imap4rev1 subset: list, select, fetch, uid
+   search/store, append to drafts, expunge, starttls before login). what is left is the
+   newer protocol, which an agent would rather speak. the old entry stays for context: an agent is fine with this API; a human who wants a
    mail client is not. JMAP is the smaller, better-shaped job.
 2. **inbox-scoped API keys and address changes.** both are containment problems, not
    features: today a tenant key can touch every inbox, and renaming an address means
