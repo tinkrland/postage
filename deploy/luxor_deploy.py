@@ -52,6 +52,8 @@ HOME = os.path.expanduser("~")
 SMTP_PORT, DNS_PORT, API_PORT, SUB_PORT, IMAP_PORT = (int(x) for x in sys.argv[1:6])
 DB = os.path.join(HOME, ".postage", "postage.db")
 ROOT = os.path.join(HOME, "postage")
+sys.path.insert(0, ROOT)
+from src import tls
 cred = json.load(open(os.path.join(HOME, "cred.json")))
 checks, report = {}, {}
 
@@ -292,13 +294,73 @@ check("imap_flag_write_reaches_the_store", uids[0] not in still_unseen, still_un
 check("imap_append_lands_in_drafts", appended[0] == "OK" and int(drafts[0]) >= 1,
       [d.decode() if isinstance(d, bytes) else str(d) for d in drafts])
 
+
+# ---------------------------------------------------------------- plus addressing and identity
+smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=15).sendmail(
+    "dana@example.com", ["ava+signup42@agents.satchelpost.dev"],
+    "From: dana@example.com\r\nTo: ava+signup42@agents.satchelpost.dev\r\n"
+    "Subject: plus tag\r\nMessage-ID: <plus@example.com>\r\n\r\nbody\r\n")
+tagged = cli("message", "list", "--inbox", "ava@agents.satchelpost.dev", "--label", "signup42")
+check("plus_tag_reaches_the_inbox_and_keeps_the_tag", tagged.get("count") >= 1,
+      tagged.get("count"))
+
+with smtplib.SMTP("127.0.0.1", SUB_PORT, timeout=15) as client:
+    client.starttls(context=tls.client_context())
+    client.login(cred["username"], cred["password"])
+    sibling_refused = None
+    try:
+        client.sendmail("ops@agents.satchelpost.dev", ["dana@example.com"],
+                        "Subject: forged\r\n\r\nnope\r\n")
+    except smtplib.SMTPSenderRefused as exc:
+        sibling_refused = str(exc)
+check("a_password_does_not_let_you_speak_as_a_sibling", bool(sibling_refused)
+      and "not yours to send as" in sibling_refused, (sibling_refused or "accepted!")[:80])
+
+with smtplib.SMTP("127.0.0.1", SUB_PORT, timeout=15) as client:
+    client.starttls(context=tls.client_context())
+    client.login(cred["username"], cred["password"])
+    alias_refused = None
+    try:
+        client.sendmail("research@agents.satchelpost.dev", ["dana@example.com"],
+                        "Subject: alias\r\n\r\nnope\r\n")
+    except smtplib.SMTPSenderRefused as exc:
+        alias_refused = str(exc)
+check("an_alias_is_receive_only_until_granted", bool(alias_refused)
+      and "grant it" in alias_refused, (alias_refused or "accepted!")[:80])
+
+cli("send-as", "add", "ava@agents.satchelpost.dev", "research@agents.satchelpost.dev")
+with smtplib.SMTP("127.0.0.1", SUB_PORT, timeout=15) as client:
+    client.starttls(context=tls.client_context())
+    client.login(cred["username"], cred["password"])
+    client.sendmail("research@agents.satchelpost.dev", ["dana@example.com"],
+                    "Subject: granted\r\n\r\nnow it may\r\n")
+granted_row = conn.execute(
+    "SELECT from_addr FROM messages WHERE direction = 'outbound' AND from_addr LIKE 'research@%'"
+).fetchone()
+check("the_grant_lets_the_alias_send", granted_row is not None,
+      dict(granted_row) if granted_row else "no outbound as research@")
+
+setup = cli("smtp-setup", "ava@agents.satchelpost.dev")
+check("smtp_setup_is_per_inbox", setup.get("smtp", {}).get("port") == SUB_PORT
+      and setup.get("smtp", {}).get("starttls") == "required",
+      setup.get("smtp", {}).get("username"))
+
+# cli() parses stdout, and this refusal only writes stderr, so run it directly
+alias_run = subprocess.run(
+    [sys.executable, "-m", "src.cli", "smtp-setup", "research@agents.satchelpost.dev"],
+    cwd=ROOT, env={**os.environ, "POSTAGE_DB": DB}, capture_output=True, text=True)
+alias_text = (alias_run.stdout or "") + (alias_run.stderr or "")
+check("an_alias_gets_no_submission_block", "receive-only" in alias_text, alias_text[:90])
+
 health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
 check("api_health", health.get("ok") is True, health)
 
 hook.shutdown()
-print(json.dumps({"checks": checks, "evidence": report}, indent=2))
 failed = [k for k, ok in checks.items() if not ok]
+# verdict first: long evidence gets trimmed by whatever is reading this
 print("RESULT:", "all checks passed" if not failed else "FAILED " + ", ".join(failed))
+print("CHECKS:", len(checks), "passed:", len(checks) - len(failed))
+print(json.dumps({"checks": checks, "evidence": report}, indent=2))
 sys.exit(0 if not failed else 1)
 """
 

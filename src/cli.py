@@ -758,7 +758,7 @@ def main(argv: list[str] | None = None) -> int:
         except addr.AddressError as exc:
             raise SystemExit(f"error: {exc}") from exc
         if address.kind != "inbox":
-            raise SystemExit(f"error: a {address.kind} does not authenticate or send; "
+            raise SystemExit(f"error: an {address.kind} does not authenticate or send; "
                              "it is receive-only by design")
         block = {
             "inbox": address.address,
