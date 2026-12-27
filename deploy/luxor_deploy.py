@@ -395,6 +395,29 @@ check("a_wrapper_is_unwrapped_on_arrival", "https://example.com/invoice" in clea
 tracking = [link.get("tracking_removed") for link in unwrapped.get("links") or []]
 check("tracking_is_named", any("utm_source" in (t or []) for t in tracking), tracking[:2])
 
+# ---------------------------------------------------------------- suppression
+suppression_added = cli("suppression", "add", "gone@example.org", "--reason", "hard_bounce")
+check("suppression_is_recorded", suppression_added.get("reason") == "hard_bounce",
+      suppression_added.get("address"))
+refused_code, refused_text = None, ""
+try:
+    with smtplib.SMTP("127.0.0.1", SUB_PORT, timeout=15) as client:
+        client.starttls(context=tls.client_context())
+        client.login(cred["username"], cred["password"])
+        client.sendmail(cred["username"], ["gone@example.org"],
+                        "Subject: should not leave\r\n\r\nhello\r\n")
+except smtplib.SMTPSenderRefused as exc:
+    refused_code, refused_text = exc.smtp_code, str(exc.smtp_error)
+except smtplib.SMTPDataError as exc:
+    refused_code, refused_text = exc.smtp_code, str(exc.smtp_error)
+except smtplib.SMTPRecipientsRefused as exc:
+    refused_code, refused_text = 550, str(exc.recipients)
+check("suppression_refuses_a_dead_address",
+      refused_code == 550 and "recipient_suppressed" in refused_text,
+      f"{refused_code} {refused_text[:70]}")
+released = cli("suppression", "rm", "gone@example.org")
+check("suppression_can_be_released", released.get("released") is True, released.get("address"))
+
 health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
 check("api_health", health.get("ok") is True, health)
 

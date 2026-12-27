@@ -8,11 +8,12 @@ how it will travel (direct, smarthost, or local) rather than which vendor holds 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 
 from . import (attachments as atts, delivery, dnsauth, events, links, mime, routing,
-               screening, trust, webhooks)
+               screening, suppression, trust, webhooks)
 from .addresses import AddressError, get as get_address
 from .db import audit, new_id, now, row_to_dict
 
@@ -120,6 +121,17 @@ def _transport(conn: sqlite3.Connection, sender: str) -> dict:
             "port": delivery.PORT, "mx": True}
 
 
+def _complaint_target(raw: str) -> str | None:
+    """the address an abuse report is about, if this message is one."""
+    if not raw or "feedback-report" not in raw.lower():
+        return None
+    for header in ("Original-Rcpt-To", "Removal-Recipient", "Original-Recipient"):
+        match = re.search(rf"^{header}:\s*<?([^\s<>]+@[^\s<>]+)>?", raw, re.I | re.M)
+        if match:
+            return match.group(1).strip().lower()
+    return None
+
+
 def resolve_sender(conn: sqlite3.Connection, tenant_id: str, address_text: str):
     """who is actually sending, and what the header should say.
 
@@ -205,6 +217,10 @@ def _commit_outbound(conn: sqlite3.Connection, tenant_id: str, address, recipien
                      flush_now: bool = True, from_addr: str | None = None) -> dict:
     if not recipients:
         raise SendError("no recipients")
+
+    # cheapest possible refusal: no message is built, no thread is touched, and the
+    # caller is told which address is the reason
+    suppression.check(conn, tenant_id, recipients)
 
     if idempotency_key:
         existing = conn.execute(
@@ -355,6 +371,14 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
         local = candidate.partition("@")[0]
         if "+" in local:
             subaddresses[candidate.lower()] = local.partition("+")[2].strip()
+
+    # an ARF report is the receiving host telling us a person pressed "spam". the
+    # address it names is the one to stop writing to, and it is worth more than the
+    # message that carried it
+    complaint = _complaint_target(parsed.get("raw") or payload.get("raw") or "")
+    if complaint:
+        suppression.add(conn, tenant_id, complaint, reason="complaint",
+                        detail="abuse report received", source="arf")
 
     scored = trust.score(parsed["subject"], parsed["text"], parsed["html"])
     extracted = trust.extract(parsed["subject"], parsed["text"], parsed["html"])

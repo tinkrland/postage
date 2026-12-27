@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from . import (addresses as addr, attachment_text, attachments, drafts, events,
-               links, sending, webhooks)
+               links, sending, suppression, webhooks)
 from . import domains as dom
 from . import recipes, routing, sending
 from .config import SURFACES, hash_key, ingest_secret, key_surface
@@ -599,6 +599,33 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
         return sending.messages(conn, key["tenant_id"], address_id=address_id, limit=limit,
                                 q=q, label=label, unread=unread, archived=archived,
                                 before=before, direction=direction, thread_id=thread_id)
+
+    @app.exception_handler(suppression.SuppressedError)
+    def _suppressed(_request, exc: suppression.SuppressedError):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=422, content=exc.to_dict())
+
+    @app.get("/v1/mail-api/suppressions")
+    def suppression_list(key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        rows = suppression.listing(conn, key["tenant_id"])
+        return {"suppressions": rows, "count": len(rows)}
+
+    @app.post("/v1/mail-api/suppressions", status_code=201)
+    def suppression_add(body: dict, key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return suppression.add(conn, key["tenant_id"], body.get("address", ""),
+                                   reason=body.get("reason") or "manual",
+                                   detail=body.get("detail") or "", source="api")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/v1/mail-api/suppressions/{address}")
+    def suppression_remove(address: str,
+                           key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return suppression.remove(conn, key["tenant_id"], address)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.get("/v1/mail-api/messages/{message_id}")
     def message_get(message_id: str, key: dict = Depends(surface_auth("mail_api", "mail:read"))):

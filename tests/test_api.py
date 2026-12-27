@@ -464,3 +464,30 @@ def test_per_inbox_smtp_and_send_as_over_http(client):
     assert revoked.status_code == 200
     assert client.get(f"/v1/mail-api/inboxes/{inbox['id']}/send-as",
                       headers=h(client.mail_key)).json()["send_as"] == []
+
+
+def test_a_suppressed_recipient_is_refused_over_http(client):
+    """422 with a machine-readable code, because a caller has to branch on it."""
+    domain_id = _domain(client, "example.dev")
+    inbox = _inbox(client, domain_id, agent="a:1", local="ava")
+
+    added = client.post("/v1/mail-api/suppressions",
+                        json={"address": "gone@example.org", "reason": "hard_bounce"},
+                        headers=h(client.mail_key))
+    assert added.status_code == 201, added.text
+
+    refused = client.post("/v1/mail-api/messages",
+                          json={"from": inbox["address"], "to": ["gone@example.org"],
+                                "subject": "hello", "text": "hi"},
+                          headers=h(client.mail_key))
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["error"] == "recipient_suppressed"
+    assert refused.json()["addresses"][0]["address"] == "gone@example.org"
+
+    listed = client.get("/v1/mail-api/suppressions", headers=h(client.mail_key)).json()
+    assert listed["count"] == 1
+
+    released = client.delete("/v1/mail-api/suppressions/gone@example.org",
+                             headers=h(client.mail_key))
+    assert released.status_code == 200, released.text
+    assert client.get("/v1/mail-api/suppressions", headers=h(client.mail_key)).json()["count"] == 0

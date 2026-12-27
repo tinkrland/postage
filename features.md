@@ -24,6 +24,7 @@ run ourselves, which we have and they do not, and which ones are genuinely still
 | display name | yes | unverified | yes (setting stored; used when we build the From header) |
 | deactivate an inbox, optionally scheduled | yes | unverified | yes — `status: paused / disabled`, scheduled not yet |
 | inbox-scoped API keys | yes | unverified | **no** — SMTP passwords are per-inbox, API keys are per-tenant |
+| Suppression list (hard bounce, complaint, manual) | yes (422 `recipient_suppressed`) | unverified | yes: learned from 5xx and ARF, refused before the message is built |
 | IMAP / SMTP credentials for a human client | yes (12 endpoints) | unverified | yes: SMTP 587 + STARTTLS, IMAP 143 + STARTTLS (subset, see below) |
 | plus addressing / subaddressing (`base+tag@`) | unverified | unverified | yes: delivers to the inbox, tag kept as a label |
 | send-as grants (an inbox sending as one of its aliases) | unverified | unverified | yes: explicit `send_as` grant, never implicit |

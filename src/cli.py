@@ -12,7 +12,7 @@ import os
 import sys
 
 from . import addresses as addr
-from . import attachment_text, delivery, dnsauth, imap, links
+from . import attachment_text, delivery, dnsauth, imap, links, suppression
 from . import domains as dom
 from . import attachments, drafts, events, recipes, routing, sending, tls, webhooks
 from .config import SURFACES, ensure_tenant, mint_key
@@ -129,6 +129,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     attachment = sub.add_parser("attachment", help="files on a message")
     attachment.add_argument("attachment_cmd", choices=["add", "get", "list", "text"])
+
+    supp = sub.add_parser("suppression", help="addresses we must not write to again")
+    supp.add_argument("suppression_cmd", choices=["list", "add", "rm"])
+    supp.add_argument("address", nargs="?")
+    supp.add_argument("--reason", choices=["hard_bounce", "complaint", "manual"],
+                      default="manual")
     attachment.add_argument("attachment_id", nargs="?")
     attachment.add_argument("--expand", action="store_true")
     attachment.add_argument("--file", help="path to upload")
@@ -516,6 +522,18 @@ def main(argv: list[str] | None = None) -> int:
         else:
             out(drafts.discard(conn, tenant_id, args.draft_id))
         return 0
+
+    if args.cmd == "suppression":
+        if args.suppression_cmd == "list":
+            rows = suppression.listing(conn, tenant_id)
+            out({"suppressions": rows, "count": len(rows)})
+        elif not args.address:
+            raise SystemExit("error: an address is required")
+        elif args.suppression_cmd == "add":
+            out(suppression.add(conn, tenant_id, args.address, reason=args.reason,
+                                source="cli"))
+        else:
+            out(suppression.remove(conn, tenant_id, args.address))
 
     if args.cmd == "attachment":
         if args.attachment_cmd == "add":

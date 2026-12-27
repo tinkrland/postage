@@ -19,7 +19,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 
-from . import dnsauth, tls, dkimauth
+from . import dnsauth, suppression, tls, dkimauth
 from .db import new_id, now, row_to_dict
 
 SMARTHOST = os.environ.get("POSTAGE_SMARTHOST")            # host:port, optional
@@ -108,6 +108,13 @@ def _finish(conn: sqlite3.Connection, row: dict, attempt: Attempt) -> None:
     attempts = row["attempts"] + 1
     if attempt.status in ("delivered", "local"):
         status, next_at = "delivered", None
+    elif attempt.status == "bounced" or (attempt.code and 500 <= attempt.code < 600):
+        # a 5xx is a verdict about the mailbox, so it is remembered as one
+        status, next_at = "bounced", None
+        if attempt.rcpt:
+            suppression.add(conn, row["tenant_id"], attempt.rcpt, reason="hard_bounce",
+                            detail=f"{attempt.code or ''} {attempt.detail}".strip(),
+                            source="delivery")
     elif attempts >= MAX_ATTEMPTS:
         status, next_at = "bounced", None
     else:

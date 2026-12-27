@@ -254,11 +254,16 @@ class Session:
                 raise SMTPError(554, "5.6.0 nothing accepted this message")
             await self.send(f"250 2.0.0 accepted {stored} of {len(self.rcpts)}")
         else:
-            sending.send_raw(
-                self.conn, self.tenant_id,
-                sender=self.mail_from, recipients=self.rcpts,
-                raw=raw, source="smtp",
-            )
+            try:
+                sending.send_raw(
+                    self.conn, self.tenant_id,
+                    sender=self.mail_from, recipients=self.rcpts,
+                    raw=raw, source="smtp",
+                )
+            except suppression.SuppressedError as exc:
+                # 5xx, not 4xx: retrying will never help, and the client should stop
+                raise SMTPError(550, f"5.7.1 recipient_suppressed: "
+                                     f"{', '.join(a['address'] for a in exc.addresses)}") from exc
             await self.send("250 2.0.0 queued")
         self.mail_from, self.rcpts = None, []
 

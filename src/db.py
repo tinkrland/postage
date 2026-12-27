@@ -110,6 +110,19 @@ CREATE TABLE IF NOT EXISTS addresses (
 -- domain or subdomain wide policy for mail that matches no address
 -- an inbox may be allowed to send as an alias it owns. never implicit, always a grant:
 -- mailcow calls this a sender acl, and without it an alias is receive-only.
+-- an address that bounced hard or complained is a fact about the address, so it
+-- outlives the message that taught us
+CREATE TABLE IF NOT EXISTS suppressions (
+  id          TEXT PRIMARY KEY,
+  tenant_id   TEXT NOT NULL,
+  address     TEXT NOT NULL,
+  reason      TEXT NOT NULL,      -- hard_bounce | complaint | manual
+  detail      TEXT,
+  source      TEXT,
+  created_at  TEXT NOT NULL,
+  UNIQUE (tenant_id, address)
+);
+
 CREATE TABLE IF NOT EXISTS send_as (
   id          TEXT PRIMARY KEY,
   tenant_id   TEXT NOT NULL,
