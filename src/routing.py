@@ -33,6 +33,7 @@ class Route:
     reply_via: str | None = None    # keep replies on the relay/mask that received them
     extra_inboxes: list[str] = field(default_factory=list)  # a distribution alias
     forwards: list[dict] = field(default_factory=list)
+    subaddress: str | None = None     # base+tag@domain: the tag, kept not discarded
     reason: str = ""
     trace: list[str] = field(default_factory=list)
 
@@ -46,6 +47,7 @@ class Route:
             "agent_ref": self.agent_ref,
             "reply_via": self.reply_via,
             "extra_inboxes": self.extra_inboxes,
+            "subaddress": self.subaddress,
             "forwards": self.forwards,
             "reason": self.reason,
             "trace": self.trace,
@@ -92,7 +94,7 @@ def _forward_rules(conn: sqlite3.Connection, domain_id: str | None,
     ]
 
 
-def resolve(conn: sqlite3.Connection, tenant_id: str, recipient: str) -> Route:
+def _resolve_exact(conn: sqlite3.Connection, tenant_id: str, recipient: str) -> Route:
     recipient = recipient.strip().lower()
     trace: list[str] = [f"recipient {recipient}"]
 
@@ -173,3 +175,35 @@ def resolve(conn: sqlite3.Connection, tenant_id: str, recipient: str) -> Route:
 
     trace.append("no catch-all")
     return Route(recipient, "reject", "none", reason="no address and no catch-all", trace=trace)
+
+
+def resolve(conn: sqlite3.Connection, tenant_id: str, recipient: str) -> Route:
+    """exact first, then plus addressing.
+
+    postfix calls this recipient_delimiter and strips the extension; stalwart keeps it as
+    a subaddress. we keep it, because "which signup was this" is the whole reason an agent
+    hands out base+something@ in the first place. the extension is a label on the message,
+    never part of who the mailbox is.
+    """
+    route = _resolve_exact(conn, tenant_id, recipient)
+    if route.action != "reject":
+        return route
+
+    local, _, domain = recipient.partition("@")
+    if "+" not in local or not domain:
+        return route
+
+    base_local, _, tag = local.partition("+")
+    tag = tag.strip()
+    if not base_local or not tag:
+        return route
+
+    base = f"{base_local}@{domain}"
+    base_route = _resolve_exact(conn, tenant_id, base)
+    if base_route.action == "reject":
+        route.trace.append(f"plus addressing tried {base}, also refused")
+        return route
+
+    base_route.subaddress = tag
+    base_route.trace.append(f"plus addressing: {recipient} -> {base} (tag {tag})")
+    return base_route

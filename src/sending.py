@@ -119,6 +119,31 @@ def _transport(conn: sqlite3.Connection, sender: str) -> dict:
             "port": delivery.PORT, "mx": True}
 
 
+def resolve_sender(conn: sqlite3.Connection, tenant_id: str, address_text: str):
+    """who is actually sending, and what the header should say.
+
+    ava+billing@ sends as ava@: the mailbox owns the identity, the tag is a header detail
+    the recipient can filter on. the api and smtp both come through here so they cannot
+    disagree about it.
+    """
+    def lookup(text: str):
+        try:
+            return get_address(conn, tenant_id, text)
+        except AddressError:
+            return None
+
+    found = lookup(address_text)
+    if found:
+        return found, address_text
+    local, _, domain = address_text.partition("@")
+    if "+" in local and domain:
+        base = f"{local.partition('+')[0]}@{domain}"
+        found = lookup(base)
+        if found:
+            return found, address_text
+    return None, address_text
+
+
 def send(conn: sqlite3.Connection, tenant_id: str, *, sender: str, to: list[str],
          subject: str, text: str, html: str | None = None,
          signature_id: str | None = None, at: str | None = None,
@@ -126,7 +151,7 @@ def send(conn: sqlite3.Connection, tenant_id: str, *, sender: str, to: list[str]
          cc: list[str] | None = None, bcc: list[str] | None = None,
          in_reply_to: str | None = None, references: list[str] | None = None,
          attachments: list[dict] | None = None) -> dict:
-    address = get_address(conn, tenant_id, sender)
+    address, sender = resolve_sender(conn, tenant_id, sender)
     if not address:
         raise SendError(f"{sender} is not an address we host")
     if address.kind not in ("inbox", "masked"):
@@ -149,14 +174,14 @@ def send(conn: sqlite3.Connection, tenant_id: str, *, sender: str, to: list[str]
                             attachments=attachments or [],
                             subject=subject, text=body_text, html=body_html,
                             at=at, requires_review=requires_review,
-                            idempotency_key=idempotency_key, in_reply_to=in_reply_to,
+                            idempotency_key=idempotency_key, from_addr=sender, in_reply_to=in_reply_to,
                             references=references)
 
 
 def send_raw(conn: sqlite3.Connection, tenant_id: str, *, sender: str,
              recipients: list[str], raw: bytes, source: str = "smtp") -> dict:
     """used by the submission listener: the message already exists, we sign and queue it."""
-    address = get_address(conn, tenant_id, sender)
+    address, sender = resolve_sender(conn, tenant_id, sender)
     if not address:
         raise SendError(f"{sender} is not an address we host")
     headers, body = mime.split(raw)
@@ -167,7 +192,7 @@ def send_raw(conn: sqlite3.Connection, tenant_id: str, *, sender: str,
         html=None, at=None, requires_review=False, idempotency_key=None,
         in_reply_to=mime.header_value(headers, "In-Reply-To"),
         references=mime.parse(raw.decode("utf-8", "surrogateescape")).get("refs") or [],
-        flush_now=False,
+        flush_now=False, from_addr=sender,
     )
 
 
@@ -176,7 +201,7 @@ def _commit_outbound(conn: sqlite3.Connection, tenant_id: str, address, recipien
                      at: str | None, requires_review: bool, idempotency_key: str | None,
                      in_reply_to: str | None, references: list[str] | None = None,
                      attachments: list[dict] | None = None,
-                     flush_now: bool = True) -> dict:
+                     flush_now: bool = True, from_addr: str | None = None) -> dict:
     if not recipients:
         raise SendError("no recipients")
 
@@ -211,7 +236,7 @@ def _commit_outbound(conn: sqlite3.Connection, tenant_id: str, address, recipien
         " to_addrs, cc_addrs, subject, text, html, message_id, in_reply_to, refs, status,"
         " extracted, attachments, via, raw, created_at)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (mid, tenant_id, thread_id, address.id, "outbound", address.address,
+        (mid, tenant_id, thread_id, address.id, "outbound", from_addr or address.address,
          json.dumps(recipients), "[]", subject, text, html,
          message_id, in_reply_to, json.dumps(refs), status,
          json.dumps({"signed": bool(domain)}), "[]", "smtp" if domain else "none",
@@ -322,6 +347,14 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
     if not recipients:
         raise SendError("inbound payload has no recipients")
 
+    # base+tag@domain is one inbox, and the tag is the only thing that says which signup
+    # it was, so it survives as a label instead of being thrown away by the resolver
+    subaddresses = {}
+    for candidate in recipients:
+        local = candidate.partition("@")[0]
+        if "+" in local:
+            subaddresses[candidate.lower()] = local.partition("+")[2].strip()
+
     scored = trust.score(parsed["subject"], parsed["text"], parsed["html"])
     extracted = trust.extract(parsed["subject"], parsed["text"], parsed["html"])
     if check_dkim and raw_bytes:
@@ -348,6 +381,9 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
         targets = [storage_id] if storage_id else []
         targets.extend(route.extra_inboxes)
 
+        subaddress = route.subaddress or subaddresses.get(recipient.lower())
+        labels = [subaddress] if subaddress else []
+
         stored = []
         for target in targets:
             thread_id = resolve_thread(
@@ -359,8 +395,8 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
             conn.execute(
                 "INSERT INTO messages (id, tenant_id, thread_id, address_id, direction, from_addr,"
                 " to_addrs, cc_addrs, subject, text, html, message_id, in_reply_to, refs, status,"
-                " trust_score, trust_verdict, extracted, attachments, via, raw, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " trust_score, trust_verdict, extracted, attachments, via, raw, labels, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (mid, tenant_id, thread_id, target, "inbound", parsed["from"],
                  json.dumps(recipients), json.dumps(parsed["cc"]), parsed["subject"],
                  parsed["text"], parsed["html"], parsed["message_id"], parsed["in_reply_to"],
@@ -368,7 +404,7 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
                  "quarantined" if scored["verdict"] == "hostile" else "received",
                  scored["score"], scored["verdict"], json.dumps(extracted),
                  json.dumps(payload.get("attachments", [])), provider,
-                 parsed.get("raw"), now()))
+                 parsed.get("raw"), json.dumps(labels), now()))
             bump_thread(conn, thread_id)
             conn.commit()
 

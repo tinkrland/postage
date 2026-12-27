@@ -897,6 +897,64 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
         except sending.SendError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    # ------------------------------------------------------------------ per-inbox smtp
+    #
+    # the two halves are deliberately separate resources: an inbox authenticates and
+    # sends, an alias receives. an alias has no password to issue and no identity to
+    # claim, which is the same rule mailcow enforces by refusing alias logins outright.
+    @app.get("/v1/mail-api/inboxes/{inbox_id}/smtp")
+    def inbox_smtp(inbox_id: str, key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        try:
+            address = addr.get(conn, key["tenant_id"], inbox_id)
+        except addr.AddressError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if address.kind != "inbox":
+            raise HTTPException(400, f"a {address.kind} does not authenticate or send")
+        return {
+            "inbox": address.address,
+            "smtp": {"host": dnsauth.MAIL_HOST, "port": 587, "starttls": "required",
+                     "username": address.address},
+            "imap": {"host": dnsauth.MAIL_HOST, "port": 143, "starttls": "required",
+                     "username": address.address},
+            "send_as": addr.send_as_list(conn, key["tenant_id"], address.address),
+            "note": "one credential per inbox; a password here cannot send as a sibling",
+        }
+
+    @app.post("/v1/mail-api/inboxes/{inbox_id}/smtp/password", status_code=201)
+    def inbox_smtp_password(inbox_id: str, body: dict | None = None,
+                            key: dict = Depends(surface_auth("mail_api", "mail:send"))):
+        try:
+            address = addr.get(conn, key["tenant_id"], inbox_id)
+            if address.kind != "inbox":
+                raise addr.AddressError(f"a {address.kind} does not authenticate")
+            return addr.issue_password(conn, key["tenant_id"], address.id,
+                                       label=(body or {}).get("label", "api"))
+        except addr.AddressError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/v1/mail-api/inboxes/{inbox_id}/send-as")
+    def inbox_send_as(inbox_id: str, key: dict = Depends(surface_auth("mail_api", "mail:read"))):
+        try:
+            return {"send_as": addr.send_as_list(conn, key["tenant_id"], inbox_id)}
+        except addr.AddressError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/v1/mail-api/inboxes/{inbox_id}/send-as", status_code=201)
+    def inbox_send_as_grant(inbox_id: str, body: dict,
+                            key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return addr.grant_send_as(conn, key["tenant_id"], inbox_id, body["address"])
+        except (addr.AddressError, KeyError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/v1/mail-api/inboxes/{inbox_id}/send-as/{address}")
+    def inbox_send_as_revoke(inbox_id: str, address: str,
+                             key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        try:
+            return addr.revoke_send_as(conn, key["tenant_id"], inbox_id, address)
+        except addr.AddressError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
     return app
 
 

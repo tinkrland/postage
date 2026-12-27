@@ -491,6 +491,66 @@ SETTINGS_KEYS = ("display_name", "reply_to", "signature_id", "metadata", "timezo
                  "forward_to", "auto_reply")
 
 
+def grant_send_as(conn: sqlite3.Connection, tenant_id: str, inbox: str,
+                  address: str) -> dict:
+    """let one inbox put another address of ours in MAIL FROM.
+
+    mailcow's sender acl, and the reason it exists: an alias must be able to receive
+    without being able to authenticate, and an inbox must not be able to claim a sibling's
+    identity just because it holds a password.
+    """
+    owner = get(conn, tenant_id, inbox)
+    if not owner or owner.kind != "inbox":
+        raise AddressError(f"{inbox} is not an inbox")
+    target = get(conn, tenant_id, address)
+    if not target:
+        raise AddressError(f"{address} is not an address we host")
+    if target.kind == "inbox" and target.id != owner.id:
+        raise AddressError("an inbox sends as itself; do not grant a sibling inbox")
+    if target.kind == "masked":
+        raise AddressError("a masked address forwards; it is not a sending identity")
+    conn.execute(
+        "INSERT OR IGNORE INTO send_as (id, tenant_id, inbox_id, address_id, created_at)"
+        " VALUES (?,?,?,?,?)",
+        (new_id("sas"), tenant_id, owner.id, target.id, now()))
+    conn.commit()
+    return {"inbox": owner.address, "send_as": target.address,
+            "note": "envelope sender is now allowed; it still has no password of its own"}
+
+
+def revoke_send_as(conn: sqlite3.Connection, tenant_id: str, inbox: str,
+                   address: str) -> dict:
+    owner = get(conn, tenant_id, inbox)
+    target = get(conn, tenant_id, address)
+    if not owner or not target:
+        raise AddressError("both addresses must exist")
+    conn.execute("DELETE FROM send_as WHERE tenant_id = ? AND inbox_id = ? AND address_id = ?",
+                 (tenant_id, owner.id, target.id))
+    conn.commit()
+    return {"inbox": owner.address, "send_as": target.address, "revoked": True}
+
+
+def send_as_list(conn: sqlite3.Connection, tenant_id: str, inbox: str) -> list[dict]:
+    owner = get(conn, tenant_id, inbox)
+    if not owner:
+        raise AddressError(f"{inbox} is not an address we host")
+    rows = conn.execute(
+        "SELECT a.address, a.kind FROM send_as s JOIN addresses a ON a.id = s.address_id"
+        " WHERE s.tenant_id = ? AND s.inbox_id = ? ORDER BY a.address",
+        (tenant_id, owner.id)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def may_send_as(conn: sqlite3.Connection, tenant_id: str, inbox_id: str,
+                address_id: str) -> bool:
+    if inbox_id == address_id:
+        return True
+    row = conn.execute(
+        "SELECT 1 FROM send_as WHERE tenant_id = ? AND inbox_id = ? AND address_id = ?",
+        (tenant_id, inbox_id, address_id)).fetchone()
+    return bool(row)
+
+
 def update_settings(conn: sqlite3.Connection, tenant_id: str, address_id: str,
                     patch: dict) -> dict:
     """per-inbox settings live in the address's config, not in new columns.

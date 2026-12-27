@@ -134,6 +134,38 @@ attachments are extracted on arrival and streamed on `GET /v1/mail-api/attachmen
 the name the sender chose is a label, never a path. `features.md` is the line-by-line
 comparison with agentmail and openmail, including the seven things still missing.
 
+## one inbox, many addresses, one identity
+
+`base+tag@domain` is the same mailbox as `base@domain`. the tag is kept as a label rather
+than thrown away, because "which signup was this" is the only reason to hand one out:
+
+```
+$ postage message list --inbox ava@agents.satchelpost.dev --label signup42
+```
+
+postfix calls this `recipient_delimiter` and strips the tag; we keep it. a tag never
+creates an address, so a plus address is not a way to sneak past provisioning.
+
+sending is a different resource from receiving. each inbox has its own submission
+credential, and that credential proves which inbox you are, not which address you may
+speak as:
+
+```
+$ postage smtp-setup ava@agents.satchelpost.dev --password
+  smtp  mx.postage.email:587  starttls required  username ava@agents.satchelpost.dev
+  imap  mx.postage.email:143  starttls required  username ava@agents.satchelpost.dev
+
+$ postage smtp-setup research@agents.satchelpost.dev
+  error: an alias does not authenticate or send; it is receive-only by design
+
+$ postage send-as add ava@agents.satchelpost.dev research@agents.satchelpost.dev
+  envelope sender is now allowed; it still has no password of its own
+```
+
+an alias is receive-only until it is granted, an inbox sends as itself, and a sibling
+inbox's address is refused even with a valid password. `journal/10` records which open
+source server each of those rules came from.
+
 ## the mailbox a person can open
 
 `postage serve` also answers imap on 143. it is an imap4rev1 subset, chosen by what a real

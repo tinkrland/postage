@@ -23,7 +23,7 @@ import os
 import sqlite3
 
 from . import dnsauth, routing, sending, tls
-from .addresses import check_password, find as find_address
+from .addresses import check_password, find as find_address, may_send_as
 from .db import now
 
 MAX_SIZE = 25 * 1024 * 1024
@@ -180,13 +180,34 @@ class Session:
         if sender is None:
             raise SMTPError(501, "5.1.7 malformed sender")
         if self.mode == "submission":
-            address = find_address(self.conn, self.tenant_id, sender)
+            # base+tag@ sends as base@, the same way it receives as base@
+            identity = sender
+            local, _, domain = identity.partition("@")
+            if "+" in local and domain:
+                identity = f"{local.partition('+')[0]}@{domain}"
+
+            address = find_address(self.conn, self.tenant_id, identity)
             if not address:
-                raise SMTPError(550, f"5.7.1 {sender} is not yours to send from")
-            if address.kind not in ("inbox", "masked"):
-                raise SMTPError(550, f"5.7.1 a {address.kind} does not send; send from its inbox")
+                raise SMTPError(550, f"5.7.1 {identity} is not yours to send from")
             if address.status != "active":
-                raise SMTPError(550, f"5.7.1 {sender} is {address.status}")
+                raise SMTPError(550, f"5.7.1 {identity} is {address.status}")
+
+            # a password proves who you are, not who you may speak as. without this check
+            # any inbox in the tenant could put a sibling's address in MAIL FROM.
+            granted = may_send_as(self.conn, self.tenant_id,
+                                  self.authed["address_id"], address.id)
+
+            if address.kind in ("inbox", "masked"):
+                if not granted:
+                    raise SMTPError(
+                        550, f"5.7.1 {identity} is not yours to send as; "
+                             f"authenticated as {self.authed['address']}")
+            elif not granted:
+                # an alias is receive-only until somebody says otherwise, out loud
+                raise SMTPError(
+                    550, f"5.7.1 an {address.kind} does not send; "
+                         f"grant it with `postage send-as add {self.authed['address']} "
+                         f"{identity}`")
         self.mail_from = sender
         self.rcpts = []
         await self.send("250 2.1.0 sender ok")

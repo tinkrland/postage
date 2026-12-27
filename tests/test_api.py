@@ -427,3 +427,40 @@ def test_webhooks_and_threads_over_http(client):
         f"/v1/mail-api/webhooks/{created.json()['webhook']['id']}/deliveries",
         headers=h(client.mail_key)).json()["deliveries"]
     assert deliveries and deliveries[0]["event"] == "message.received"
+
+def test_per_inbox_smtp_and_send_as_over_http(client):
+    """the two halves of an inbox: one credential to send, one grant to speak as an alias."""
+    domain_id = _domain(client, "satchelpost.dev")
+    inbox = _inbox(client, domain_id, agent="satchel:ava-01", local="ava")
+    alias = client.post("/v1/mail-api/aliases",
+                        json={"inbox_id": inbox["id"], "local_part": "research"},
+                        headers=h(client.mail_key)).json()["alias"]
+
+    block = client.get(f"/v1/mail-api/inboxes/{inbox['id']}/smtp", headers=h(client.mail_key)).json()
+    assert block["smtp"]["username"] == inbox["address"]
+    assert block["smtp"]["starttls"] == "required"
+    assert block["imap"]["port"] == 143
+    assert block["send_as"] == []
+
+    issued = client.post(f"/v1/mail-api/inboxes/{inbox['id']}/smtp/password", json={},
+                         headers=h(client.mail_key))
+    assert issued.status_code == 201, issued.text
+    assert issued.json()["password"].startswith("psg_")
+
+    # the same resource answers for any address, and refuses the ones that cannot send
+    refused = client.get(f"/v1/mail-api/inboxes/{alias['id']}/smtp", headers=h(client.mail_key))
+    assert refused.status_code == 400, "an alias has no submission block"
+    assert "does not authenticate" in refused.json()["detail"]
+
+    granted = client.post(f"/v1/mail-api/inboxes/{inbox['id']}/send-as",
+                          json={"address": alias["address"]}, headers=h(client.mail_key))
+    assert granted.status_code == 201, granted.text
+    listed = client.get(f"/v1/mail-api/inboxes/{inbox['id']}/send-as",
+                        headers=h(client.mail_key)).json()["send_as"]
+    assert [row["address"] for row in listed] == [alias["address"]]
+
+    revoked = client.delete(f"/v1/mail-api/inboxes/{inbox['id']}/send-as/{alias['address']}",
+                            headers=h(client.mail_key))
+    assert revoked.status_code == 200
+    assert client.get(f"/v1/mail-api/inboxes/{inbox['id']}/send-as",
+                      headers=h(client.mail_key)).json()["send_as"] == []

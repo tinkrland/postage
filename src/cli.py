@@ -239,6 +239,22 @@ def build_parser() -> argparse.ArgumentParser:
     afan_rm.add_argument("alias")
     afan_rm.add_argument("inbox")
 
+    sendas = sub.add_parser("send-as", help="who may put which address in MAIL FROM")
+    sasub = sendas.add_subparsers(dest="send_as_cmd", required=True)
+    sal = sasub.add_parser("list")
+    sal.add_argument("inbox")
+    saa = sasub.add_parser("add")
+    saa.add_argument("inbox")
+    saa.add_argument("address")
+    sar = sasub.add_parser("rm")
+    sar.add_argument("inbox")
+    sar.add_argument("address")
+
+    smtp_setup = sub.add_parser("smtp-setup", help="the submission block for one inbox")
+    smtp_setup.add_argument("inbox")
+    smtp_setup.add_argument("--password", action="store_true",
+                            help="issue a fresh app password and print it")
+
     relay = sub.add_parser("relay", help="revocable public front doors")
     rsub = relay.add_subparsers(dest="relay_cmd", required=True)
     rnew = rsub.add_parser("new")
@@ -721,6 +737,43 @@ def main(argv: list[str] | None = None) -> int:
         out({"alias": alias.to_dict(),
              "delivers_to": addr.get(conn, tenant_id, alias.parent_id).address,
              "note": "an alias has no storage and cannot send"})
+        return 0
+
+    if args.cmd == "send-as":
+        try:
+            if args.send_as_cmd == "list":
+                out({"inbox": args.inbox,
+                     "send_as": addr.send_as_list(conn, tenant_id, args.inbox)})
+            elif args.send_as_cmd == "add":
+                out(addr.grant_send_as(conn, tenant_id, args.inbox, args.address))
+            else:
+                out(addr.revoke_send_as(conn, tenant_id, args.inbox, args.address))
+        except addr.AddressError as exc:
+            raise SystemExit(f"error: {exc}") from exc
+        return 0
+
+    if args.cmd == "smtp-setup":
+        try:
+            address = addr.get(conn, tenant_id, args.inbox)
+        except addr.AddressError as exc:
+            raise SystemExit(f"error: {exc}") from exc
+        if address.kind != "inbox":
+            raise SystemExit(f"error: a {address.kind} does not authenticate or send; "
+                             "it is receive-only by design")
+        block = {
+            "inbox": address.address,
+            "smtp": {"host": dnsauth.MAIL_HOST, "port": 587, "starttls": "required",
+                     "username": address.address},
+            "imap": {"host": dnsauth.MAIL_HOST, "port": 143, "starttls": "required",
+                     "username": address.address},
+            "send_as": addr.send_as_list(conn, tenant_id, address.address),
+        }
+        if args.password:
+            block["smtp"]["password"] = addr.issue_password(
+                conn, tenant_id, address.id, label="smtp-setup")["password"]
+        else:
+            block["smtp"]["password"] = "run with --password to issue one"
+        out(block)
         return 0
 
     if args.cmd == "relay":
