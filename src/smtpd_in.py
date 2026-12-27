@@ -22,7 +22,7 @@ import base64
 import os
 import sqlite3
 
-from . import dnsauth, routing, sending, tls
+from . import dnsauth, routing, sending, suppression, tls
 from .addresses import check_password, find as find_address, may_send_as
 from .db import now
 
