@@ -166,6 +166,30 @@ an alias is receive-only until it is granted, an inbox sends as itself, and a si
 inbox's address is refused even with a valid password. `journal/10` records which open
 source server each of those rules came from.
 
+## read it before the agent does
+
+every message is screened on arrival, with no model call anywhere in the path:
+
+```
+$ postage message screen msg_6f4dcad9f4694c66
+{ "verdict": "hostile", "held": true, "labels": ["ai:injection-risk", "phish"],
+  "signals": ["credential_page", "injection", "link_lookalike", "reply_to_mismatch"],
+  "reasons": { "link_lookalike": "a link points at paypa1-secure.example, which imitates paypal", ... } }
+
+$ postage message links msg_6f4dcad9f4694c66
+{ "links": [ { "url": "https://www.google.com/url?q=https%3A%2F%2Fpaypa1-secure.example%2Flogin&utm_source=mail",
+               "clean": "https://paypa1-secure.example/login",
+               "tracking_removed": ["utm_source"], "signals": ["lookalike:paypal"] } ] }
+
+$ postage attachment text att_2196898bcb304414
+{ "filename": "invoice.pdf", "method": "pdf_builtin", "chars": 412, "text": "Invoice 42 total 900" }
+```
+
+unwrapping a wrapper is a string operation, so it runs on every message and cannot act as
+a beacon. following the chain is `--expand`, because that one tells the sender you opened
+the mail. a hostile message is held rather than delivered, and search reaches inside
+attachments because their text was read when they arrived.
+
 ## the mailbox a person can open
 
 `postage serve` also answers imap on 143. it is an imap4rev1 subset, chosen by what a real

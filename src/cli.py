@@ -12,7 +12,7 @@ import os
 import sys
 
 from . import addresses as addr
-from . import delivery, dnsauth, imap
+from . import attachment_text, delivery, dnsauth, imap, links
 from . import domains as dom
 from . import attachments, drafts, events, recipes, routing, sending, tls, webhooks
 from .config import SURFACES, ensure_tenant, mint_key
@@ -98,11 +98,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     message = sub.add_parser("message", help="one message: read it, label it, release it")
     message.add_argument("message_cmd",
-                         choices=["list", "show", "mark", "label", "release", "reject"])
+                         choices=["list", "show", "mark", "label", "links", "screen", "release",
+                              "reject"])
     message.add_argument("message_id", nargs="?")
     message.add_argument("--inbox")
     message.add_argument("--q", help="search subject, body and senders")
     message.add_argument("--label")
+    message.add_argument("--expand", action="store_true",
+                         help="with links: follow the chain for real, which tells the sender")
     message.add_argument("--unread", action="store_true")
     message.add_argument("--archived", action="store_true")
     message.add_argument("--before", help="keyset cursor from a previous page")
@@ -125,8 +128,9 @@ def build_parser() -> argparse.ArgumentParser:
     draft.add_argument("--review", action="store_true")
 
     attachment = sub.add_parser("attachment", help="files on a message")
-    attachment.add_argument("attachment_cmd", choices=["add", "get", "list"])
+    attachment.add_argument("attachment_cmd", choices=["add", "get", "list", "text"])
     attachment.add_argument("attachment_id", nargs="?")
+    attachment.add_argument("--expand", action="store_true")
     attachment.add_argument("--file", help="path to upload")
     attachment.add_argument("--message-id")
 
@@ -452,6 +456,32 @@ def main(argv: list[str] | None = None) -> int:
             if not args.label:
                 raise SystemExit("error: --label is required")
             out(sending.mark(conn, tenant_id, args.message_id, add_labels=[args.label]))
+        elif args.message_cmd == "links":
+            row = conn.execute("SELECT * FROM messages WHERE tenant_id = ? AND id = ?",
+                               (tenant_id, args.message_id)).fetchone()
+            if not row:
+                raise SystemExit(f"error: no message {args.message_id}")
+            extracted = json.loads(row["extracted"] or "{}")
+            found = extracted.get("links") or links.extract(
+                row["text"] or "", row["html"] or "",
+                sender_domain=(row["from_addr"] or "").rsplit("@", 1)[-1])
+            if args.expand:
+                found = [{**link, "expanded": links.expand(link["clean"] or link["url"])}
+                         for link in found]
+            out({"message_id": args.message_id, "links": found,
+                 "summary": links.summarize(found), "expanded": bool(args.expand)})
+        elif args.message_cmd == "screen":
+            row = conn.execute("SELECT * FROM messages WHERE tenant_id = ? AND id = ?",
+                               (tenant_id, args.message_id)).fetchone()
+            if not row:
+                raise SystemExit(f"error: no message {args.message_id}")
+            extracted = json.loads(row["extracted"] or "{}")
+            screened = extracted.get("screening")
+            if not screened:
+                raise SystemExit("error: this message was stored before screening ran")
+            out({"message_id": args.message_id, "status": row["status"],
+                 "trust_score": row["trust_score"], "trust_verdict": row["trust_verdict"],
+                 "held": row["status"] == "quarantined", **screened})
         elif args.message_cmd == "release":
             conn.execute("UPDATE messages SET status = 'received' WHERE tenant_id = ? AND id = ?",
                          (tenant_id, args.message_id))

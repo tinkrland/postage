@@ -2,10 +2,12 @@
 # commit and push. nothing clever: one repo, one branch, a message that says what moved.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export GIT_DIR="$PWD/.git" GIT_WORK_TREE="$PWD"
+# the repo's git dir can live outside the tree; respect it when it is set
+export GIT_DIR="${POSTAGE_GIT_DIR:-$PWD/.git}" GIT_WORK_TREE="$PWD"
 message="${1:-postage: update}"
-[ -d .git ] || git init -q -b main
+[ -d "$GIT_DIR" ] || git init -q -b main
 git add -A
 git -c core.pager=cat commit -q -m "$message" || echo "nothing to commit"
-git push -q "https://x-access-token:${GITHUB_TOKEN:?GITHUB_TOKEN not set}@github.com/tinkrland/postage.git" main
+token="${GITHUB_TOKEN_2:-${GITHUB_TOKEN:?neither GITHUB_TOKEN_2 nor GITHUB_TOKEN is set}}"
+git push -q "https://x-access-token:${token}@github.com/tinkrland/postage.git" main
 echo "pushed $(git rev-parse --short HEAD) to tinkrland/postage"

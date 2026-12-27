@@ -11,7 +11,8 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 
-from . import attachments as atts, delivery, dnsauth, events, mime, routing, trust, webhooks
+from . import (attachments as atts, delivery, dnsauth, events, links, mime, routing,
+               screening, trust, webhooks)
 from .addresses import AddressError, get as get_address
 from .db import audit, new_id, now, row_to_dict
 
@@ -357,10 +358,33 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
 
     scored = trust.score(parsed["subject"], parsed["text"], parsed["html"])
     extracted = trust.extract(parsed["subject"], parsed["text"], parsed["html"])
+    auth_state = {}
     if check_dkim and raw_bytes:
         verdict = dnsauth.verify_inbound(raw_bytes)
         extracted["dkim"] = {"ok": verdict.ok, "reason": verdict.reason,
                              "domain": verdict.domain, "selector": verdict.selector}
+        auth_state["dkim"] = "pass" if verdict.ok else "fail"
+
+    # links are unwrapped offline: a wrapper is a string, and following it for real tells
+    # the sender we opened the mail, so that stays an explicit choice at read time
+    sender_domain = (parsed["from"] or "").rsplit("@", 1)[-1].strip().strip(">").lower()
+    link_list = links.extract(parsed["text"], parsed["html"], sender_domain=sender_domain)
+    extracted["links"] = link_list[:25]
+    extracted["link_summary"] = links.summarize(link_list)
+
+    # injection is about the body, phishing is about the claim. both are scored here,
+    # before an agent is allowed to read a single word of the message
+    screened = screening.screen(
+        subject=parsed["subject"], text=parsed["text"], html=parsed["html"],
+        from_addr=parsed["from"], from_name=parsed.get("from_name") or "",
+        reply_to=parsed.get("reply_to") or "", auth=auth_state,
+        links=link_list, attachments=payload.get("attachments") or [])
+    extracted["screening"] = screened
+
+    final_score = max(scored["score"], screened["score"])
+    final_verdict = ("hostile" if final_score >= 0.6 else
+                     "suspicious" if final_score >= 0.3 else "clean")
+    hold = screened["hold"] or scored["verdict"] == "hostile"
 
     results = []
     for recipient in recipients:
@@ -382,7 +406,7 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
         targets.extend(route.extra_inboxes)
 
         subaddress = route.subaddress or subaddresses.get(recipient.lower())
-        labels = [subaddress] if subaddress else []
+        labels = ([subaddress] if subaddress else []) + screened["labels"]
 
         stored = []
         for target in targets:
@@ -401,8 +425,8 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
                  json.dumps(recipients), json.dumps(parsed["cc"]), parsed["subject"],
                  parsed["text"], parsed["html"], parsed["message_id"], parsed["in_reply_to"],
                  json.dumps(parsed.get("refs") or []),
-                 "quarantined" if scored["verdict"] == "hostile" else "received",
-                 scored["score"], scored["verdict"], json.dumps(extracted),
+                 "quarantined" if hold else "received",
+                 final_score, final_verdict, json.dumps(extracted),
                  json.dumps(payload.get("attachments", [])), provider,
                  parsed.get("raw"), json.dumps(labels), now()))
             bump_thread(conn, thread_id)
@@ -420,13 +444,16 @@ def ingest(conn: sqlite3.Connection, tenant_id: str, payload: dict, *,
             events.emit(conn, tenant_id, "message.received", address_id=target,
                         message_id=mid, thread_id=thread_id,
                         payload={"subject": parsed["subject"], "from": parsed["from"],
-                                 "trust": scored})
+                                 "trust": {"score": final_score, "verdict": final_verdict,
+                                           "signals": screened["signals"]}})
             webhooks.enqueue(conn, tenant_id, "message.received", {
                 "message_id": mid, "thread_id": thread_id, "address_id": target,
                 "from": parsed["from"], "to": recipients, "subject": parsed["subject"],
                 "text": parsed["text"], "received_at": now(),
                 "attachments": [a.get("filename") for a in kept] if raw_bytes else [],
-                "trust": scored, "extracted": extracted,
+                "trust": {"score": final_score, "verdict": final_verdict,
+                          "signals": screened["signals"], "labels": screened["labels"]},
+                "extracted": extracted,
             }, message_id=mid)
             stored.append({"message_id": mid, "thread_id": thread_id, "address_id": target,
                            "attachments": len(kept) if raw_bytes else 0})
@@ -484,8 +511,9 @@ def messages(conn: sqlite3.Connection, tenant_id: str, *, address_id: str | None
     if q:
         like = f"%{q}%"
         sql += (" AND (m.subject LIKE ? OR m.text LIKE ? OR m.from_addr LIKE ?"
-                " OR m.to_addrs LIKE ?)")
-        params.extend([like, like, like, like])
+                " OR m.to_addrs LIKE ? OR EXISTS (SELECT 1 FROM attachments a"
+                " WHERE a.message_id = m.id AND a.text LIKE ?))")
+        params.extend([like, like, like, like, like])
     if before:
         sql += " AND m.rowid < ?"
         params.append(int(before))

@@ -395,6 +395,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 # columns added after the first release; create_all cannot add them
 _ADDED_COLUMNS = {
+    "attachments": {
+        "text": "TEXT",
+        "text_method": "TEXT",
+        "text_chars": "INTEGER NOT NULL DEFAULT 0",
+        "text_reason": "TEXT",
+        "text_at": "TEXT",
+    },
     "domains": {
         "mail_host": "TEXT",
         "zone_serial": "INTEGER NOT NULL DEFAULT 1",

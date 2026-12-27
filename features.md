@@ -101,3 +101,19 @@ for the inbox surface an agent actually uses — read, thread, label, search, dr
 send, be told — we are at parity or better, and we own every layer underneath it. the gap
 that matters is IMAP/JMAP, because it is the one thing a vendor gives you that you cannot
 build by adding an endpoint.
+
+### screening, links and attachments
+
+| capability | agentmail | agentboxd (Homingbox) | postage |
+|---|---|---|---|
+| link unwrapping (tracking wrapper → destination) | unverified | yes (per the site's copy) | yes, offline by default: `links.analyze`, `message links` |
+| tracking parameter stripping | unknown | unknown | yes: utm/gclid/fbclid/mc_*/_hs* and 60 more |
+| follow the redirect chain | unknown | unknown | yes, opt-in: `--expand`, because it beacons |
+| shortener resolution | unknown | unknown | no, and it says so rather than guessing |
+| text from pdf/office/csv attachments | unknown | yes (local, deterministic) | yes: pdftotext or a builtin pdf reader, office xml, decode |
+| image ocr | unknown | yes | yes when tesseract is installed; a reason when it is not |
+| attachment text is searchable | unknown | unknown | yes: `--q` reaches inside files |
+| prompt-injection screening | unknown | yes, model triage, held from the agent | yes, rules, no model; held as `quarantined` |
+| phishing screening | unknown | partial (auth + triage) | yes: display-name spoof, reply-to, anchor mismatch, punycode, ip, userinfo, programs |
+| per-signal reason for the agent | unknown | a warning string | yes, `reasons` keyed by signal |
+

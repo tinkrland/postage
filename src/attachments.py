@@ -20,6 +20,7 @@ from email import message_from_bytes, policy
 from email.message import Message
 from pathlib import Path
 
+from . import attachment_text
 from .db import new_id, now, row_to_dict
 
 DATA_DIR = Path(os.environ.get("POSTAGE_DATA_DIR", str(Path.home() / ".postage" / "files")))
@@ -56,16 +57,22 @@ def save(conn: sqlite3.Connection, tenant_id: str, *, filename: str | None,
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     name = safe_name(filename)
+    # read the file now, deterministically: the same bytes give the same text, and a
+    # caller never has to wonder whether a search covers what is inside an attachment
+    read = attachment_text.text_of(data, content_type or "", name)
     conn.execute(
         "INSERT INTO attachments (id, tenant_id, message_id, draft_id, filename,"
-        " content_type, size, sha256, path, inline, created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        " content_type, size, sha256, path, inline, text, text_method, text_chars,"
+        " text_reason, text_at, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (attachment_id, tenant_id, message_id, draft_id, name,
          (content_type or "application/octet-stream").split(";")[0].strip(),
-         len(data), hashlib.sha256(data).hexdigest(), str(target), 1 if inline else 0, now()))
+         len(data), hashlib.sha256(data).hexdigest(), str(target), 1 if inline else 0,
+         read["text"], read["method"], read["chars"], read["reason"], now(), now()))
     conn.commit()
     return {"id": attachment_id, "filename": name, "content_type": content_type,
-            "size": len(data)}
+            "size": len(data), "text_chars": read["chars"], "text_method": read["method"],
+            "text_reason": read["reason"]}
 
 
 def from_raw(conn: sqlite3.Connection, tenant_id: str, raw: bytes,
