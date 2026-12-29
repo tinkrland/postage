@@ -294,6 +294,9 @@ def build_parser() -> argparse.ArgumentParser:
     adl.add_argument("--kind", choices=list(addr.KINDS))
     adg = adsub.add_parser("show")
     adg.add_argument("key")
+    adr = adsub.add_parser("rename", help="move an inbox; the old address becomes an alias")
+    adr.add_argument("address")
+    adr.add_argument("local_part")
     ado = adsub.add_parser("status")
     ado.add_argument("key")
     ado.add_argument("status", choices=["active", "paused", "disabled"])
@@ -861,6 +864,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     if args.cmd == "address":
+        if args.address_cmd == "rename":
+            try:
+                out(addr.rename(conn, tenant_id, args.address, local_part=args.local_part))
+            except addr.AddressError as exc:
+                raise SystemExit(f"error: {exc}") from exc
+            return 0
         if args.address_cmd == "list":
             try:
                 rows = addr.list_addresses(conn, tenant_id, args.kind)

@@ -989,6 +989,17 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
     # the two halves are deliberately separate resources: an inbox authenticates and
     # sends, an alias receives. an alias has no password to issue and no identity to
     # claim, which is the same rule mailcow enforces by refusing alias logins outright.
+    @app.post("/v1/mail-api/inboxes/{inbox_id}/rename")
+    def inbox_rename(inbox_id: str, body: dict,
+                     key: dict = Depends(surface_auth("mail_api", "mail:write"))):
+        """the old address becomes an alias, and every message stays where it was."""
+        try:
+            return addr.rename(conn, key["tenant_id"], inbox_id,
+                               local_part=body.get("local_part"),
+                               new_address=body.get("address"))
+        except addr.AddressError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.get("/v1/mail-api/inboxes/{inbox_id}/smtp")
     def inbox_smtp(inbox_id: str, key: dict = Depends(surface_auth("mail_api", "mail:read"))):
         try:

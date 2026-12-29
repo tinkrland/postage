@@ -166,6 +166,21 @@ an alias is receive-only until it is granted, an inbox sends as itself, and a si
 inbox's address is refused even with a valid password. `journal/10` records which open
 source server each of those rules came from.
 
+## a rename keeps the mailbox
+
+```
+$ postage address rename ava@agents.satchelpost.dev ada
+{ "inbox": "ada@agents.satchelpost.dev",
+  "previous": "ava@agents.satchelpost.dev",
+  "old_address_is_now": { "address": "ava@agents.satchelpost.dev", "kind": "alias" },
+  "history_kept": true }
+```
+
+the row keeps its id, so threads, attachments and app passwords survive; the old spelling
+becomes a receive-only alias pointing at the same inbox. a rename stays on the same domain:
+moving to another domain is a new inbox, because the DKIM key and the history belong to the
+old one.
+
 ## read it before the agent does
 
 every message is screened on arrival, with no model call anywhere in the path:

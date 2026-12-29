@@ -551,6 +551,57 @@ def may_send_as(conn: sqlite3.Connection, tenant_id: str, inbox_id: str,
     return bool(row)
 
 
+def rename(conn: sqlite3.Connection, tenant_id: str, address: str, *,
+           local_part: str | None = None, new_address: str | None = None) -> dict:
+    """move an inbox to a new address without losing a message.
+
+    the row keeps its id, so threads, passwords, send-as grants and attachment paths all
+    survive: only the string changes. the old spelling then becomes an alias pointing at
+    the same inbox, which is what agentmail does and what a person expects after a rename.
+    """
+    target = get(conn, tenant_id, address)
+    if not target:
+        raise AddressError(f"{address} is not an address we host")
+    if target.kind != "inbox":
+        raise AddressError(f"a {target.kind} is not renamed; only an inbox moves")
+
+    old_local, _, old_domain = target.address.partition("@")
+    if new_address:
+        wanted = new_address.strip().lower()
+        wanted_local, _, wanted_domain = wanted.partition("@")
+        if wanted_domain != old_domain:
+            raise AddressError("a rename stays on the same domain; use a new inbox to move")
+        local_part = wanted_local
+    local_part = (local_part or "").strip().lower()
+    if not local_part:
+        raise AddressError("a new local part is required")
+    new_addr = f"{local_part}@{old_domain}"
+    if new_addr == target.address:
+        raise AddressError(f"{address} is already that address")
+    try:
+        taken = get(conn, tenant_id, new_addr)
+    except AddressError:
+        taken = None
+    if taken:
+        raise AddressError(f"{new_addr} is already taken")
+
+    try:
+        # free the old string first, then take it back as an alias: one transaction, so a
+        # failure cannot leave the inbox addressless
+        conn.execute("UPDATE addresses SET address = ?, local_part = ? WHERE id = ?",
+                     (new_addr, local_part, target.id))
+        alias = add_alias(conn, tenant_id, inbox_id=target.id, local_part=old_local,
+                          label="former address")
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise AddressError(f"could not rename: {exc}") from exc
+
+    return {"inbox": new_addr, "previous": target.address,
+            "old_address_is_now": {"address": alias.address, "kind": alias.kind},
+            "history_kept": True}
+
+
 def update_settings(conn: sqlite3.Connection, tenant_id: str, address_id: str,
                     patch: dict) -> dict:
     """per-inbox settings live in the address's config, not in new columns.

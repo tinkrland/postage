@@ -418,6 +418,25 @@ check("suppression_refuses_a_dead_address",
 released = cli("suppression", "rm", "gone@example.org")
 check("suppression_can_be_released", released.get("released") is True, released.get("address"))
 
+# ---------------------------------------------------------------- rename (last: it moves ava)
+before = cli("message", "list", "--inbox", "ava@agents.satchelpost.dev")
+renamed = cli("address", "rename", "ava@agents.satchelpost.dev", "ada")
+check("a_rename_keeps_the_history",
+      renamed.get("inbox") == "ada@agents.satchelpost.dev"
+      and renamed.get("old_address_is_now", {}).get("kind") == "alias",
+      {k: renamed.get(k) for k in ("inbox", "previous")})
+after = cli("message", "list", "--inbox", "ada@agents.satchelpost.dev")
+check("the_mailbox_kept_its_messages",
+      after.get("count", 0) == before.get("count", -1),
+      {"before": before.get("count"), "after": after.get("count")})
+with smtplib.SMTP("127.0.0.1", SMTP_PORT, timeout=15) as client:
+    client.sendmail("dana@example.com", ["ava@agents.satchelpost.dev"],
+                    "From: dana@example.com\r\nTo: ava@agents.satchelpost.dev\r\n"
+                    "Subject: to the old name\r\nMessage-ID: <old@example.com>\r\n\r\nbody\r\n")
+old_name = cli("message", "list", "--inbox", "ada@agents.satchelpost.dev")
+check("the_old_address_still_delivers", old_name.get("count", 0) == after.get("count", -1) + 1,
+      {"after": after.get("count"), "now": old_name.get("count")})
+
 health = json.load(urllib.request.urlopen("http://127.0.0.1:%d/healthz" % API_PORT))
 check("api_health", health.get("ok") is True, health)
 
