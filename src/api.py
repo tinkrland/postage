@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from . import (addresses as addr, attachment_text, attachments, drafts, events,
+from . import (addresses as addr, attachment_text, attachments, drafts, events, jmap,
                links, sending, suppression, webhooks)
 from . import domains as dom
 from . import recipes, routing, sending
@@ -1052,6 +1052,9 @@ def create_app(conn: sqlite3.Connection, tenant_id: str) -> FastAPI:
             return addr.revoke_send_as(conn, key["tenant_id"], inbox_id, address)
         except addr.AddressError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    # jmap rides on the same app and store: tier one is read and sync
+    jmap.attach(app, conn)
 
     return app
 

@@ -418,6 +418,32 @@ check("suppression_refuses_a_dead_address",
 released = cli("suppression", "rm", "gone@example.org")
 check("suppression_can_be_released", released.get("released") is True, released.get("address"))
 
+# ---------------------------------------------------------------- jmap tier one
+def jmap(method_calls, since=None):
+    body = json.dumps({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                       "methodCalls": method_calls}).encode()
+    token = base64.b64encode(f"{cred['username']}:{cred['password']}".encode()).decode()
+    request = urllib.request.Request(
+        "http://127.0.0.1:%d/jmap/api" % API_PORT, data=body, method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Basic {token}"})
+    return json.load(urllib.request.urlopen(request))
+
+token = base64.b64encode(f"{cred['username']}:{cred['password']}".encode()).decode()
+session_doc = json.load(urllib.request.urlopen(urllib.request.Request(
+    "http://127.0.0.1:%d/.well-known/jmap" % API_PORT,
+    headers={"Authorization": f"Basic {token}"})))
+check("jmap_session_opens", session_doc.get("apiUrl", "").endswith("/jmap/api")
+      and bool(session_doc.get("accounts")), session_doc.get("state"))
+account = session_doc.get("primaryAccounts", {}).get("urn:ietf:params:jmap:mail")
+queried = jmap([["Email/query", {"accountId": account, "filter": {"inMailbox": "inbox"}}, "q"],
+                ["Email/get", {"accountId": account,
+                               "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}}, "g"]])
+total = queried["methodResponses"][0][1].get("total")
+subjects = [e.get("subject") for e in queried["methodResponses"][1][1].get("list", [])]
+check("jmap_query_and_get", (total or 0) >= 1 and any(subjects), {"total": total, "first": subjects[:1]})
+check("jmap_says_what_it_is_not", "tier one" in json.dumps(
+    jmap([["Email/set", {"accountId": account}, "s"]])), "Email/set refused")
+
 # ---------------------------------------------------------------- rename (last: it moves ava)
 before = cli("message", "list", "--inbox", "ava@agents.satchelpost.dev")
 renamed = cli("address", "rename", "ava@agents.satchelpost.dev", "ada")

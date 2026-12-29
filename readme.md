@@ -166,6 +166,28 @@ an alias is receive-only until it is granted, an inbox sends as itself, and a si
 inbox's address is refused even with a valid password. `journal/10` records which open
 source server each of those rules came from.
 
+## jmap, the agent door
+
+imap is there for a human with a mail client; jmap is there for anything that would rather
+speak json. one session document, batched calls, and a state string for sync:
+
+```
+$ curl -u ada@agents.satchelpost.dev:$APP_PASSWORD https://mx.example/.well-known/jmap
+{ "accounts": { "addr_...": { "name": "ada@agents.satchelpost.dev" } },
+  "apiUrl": "https://mx.example/jmap/api", "state": "s41" }
+
+$ curl -u ... -X POST https://mx.example/jmap/api -d '{
+    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+    "methodCalls": [
+      ["Email/query", {"accountId": "addr_...", "filter": {"inMailbox": "inbox"}}, "q"],
+      ["Email/get", {"accountId": "addr_...", "#ids": {"resultOf": "q", "name": "Email/query",
+                                                        "path": "/ids"}}, "g"]]}'
+```
+
+tier one is read and sync: session, mailboxes (labels included, as views), query, get, thread,
+changes, download and an SSE state stream. writing and submission are tier two, and the
+unimplemented methods say so.
+
 ## a rename keeps the mailbox
 
 ```

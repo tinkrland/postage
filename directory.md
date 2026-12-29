@@ -22,6 +22,7 @@ the work. when behaviour changes, both move in the same commit.
     routing.py               resolution order, with a trace you can read
     imap.py                  imap4rev1 subset: mailboxes as where clauses, flags as state
     suppression.py           the addresses we must not write to again, and why
+    jmap.py                  tier one: session, mailboxes as views, query, get, changes, push
     smtpd_in.py              the smtp server: inbound :25 and submission :587, starttls
     tls.py                   the certificate, and why auth waits for the upgrade
     delivery.py              outbound: mx lookup, direct-to-mx, queue, retries, bounces
